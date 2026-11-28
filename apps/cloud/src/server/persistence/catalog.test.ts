@@ -102,8 +102,13 @@ it("batches counts and stops cover traversal at the nearest matching level", asy
   const summaries = await store.summaries(roots)
   expect(summaries.get("a")).toEqual({ count: 1, cover: "cover-a-cover" })
   expect(summaries.get("b")).toEqual({ count: 1, cover: "cover-b-cover" })
-  expect(queries.length).toBeLessThanOrEqual(4)
+  expect(queries.length).toBe(3)
   expect(queries.reduce((sum, q) => sum + q.rows, 0)).toBeLessThan(15)
+
+  const covered = await store.visible("a-deep")
+  queries.length = 0
+  expect(await store.summary(covered)).toEqual({ count: 2000, cover: null })
+  expect(queries).toHaveLength(1)
 })
 
 it("keeps direct cover precedence, empty folders and trash visibility", async () => {

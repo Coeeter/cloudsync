@@ -449,7 +449,7 @@ export class CatalogStore {
   async summaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
     const summaries = new Map<string, DirectorySummary>()
     if (!directories.length) return summaries
-    const roots = directories.map((row) => ({
+    let frontier = directories.map((row) => ({
       id: row.id,
       rootId: row.id,
       path: "",
@@ -457,34 +457,35 @@ export class CatalogStore {
       hasStoredCover: !!row.thumbnailKey,
       trashRootId: row.trashRootId,
     }))
-    const counts = await this.db.all<{ id: string; count: number }>(
-      `WITH roots AS MATERIALIZED (
-         SELECT json_extract(value,'$.id') AS id,json_extract(value,'$.trashed') AS trashed FROM json_each(?)
-       ) SELECT r.id,COUNT(e.id) AS count FROM roots r LEFT JOIN entries e ON e.parentId=r.id
-       AND e.deleting=0 AND (e.deletedAt IS NULL OR r.trashed=1) GROUP BY r.id`,
-      JSON.stringify(roots),
-    )
-    for (const row of counts) summaries.set(row.id, { count: row.count, cover: null })
-    let frontier = roots.filter(
-      (root) => !root.hasStoredCover && (summaries.get(root.id)?.count ?? 0) > 0,
-    )
     const covers = new Map<
       string,
       { id: string; name: string; kind: EntryRow["kind"]; path: string }
     >()
     let direct = true
     while (frontier.length) {
-      // Group compact candidate tuples by parent. Repeating full paths and thumbnail keys for
-      // every image made the database response much larger than the listing itself.
-      const groups = await this.db.all<{ parentId: string; candidates: string }>(
-        `WITH frontier AS MATERIALIZED (
+      // Count direct children alongside their cover candidates. Deeper levels only need
+      // candidates, and return compact tuples without thumbnail keys or full paths.
+      const groups = await this.db.all<{ parentId: string; count?: number; candidates: string }>(
+        direct
+          ? `WITH roots AS MATERIALIZED (
           SELECT json_extract(value,'$.id') AS id,json_extract(value,'$.trashed') AS trashed,
+            json_extract(value,'$.trashRootId') AS trashRootId,
+            json_extract(value,'$.hasStoredCover') AS hasStoredCover FROM json_each(?)
+         ) SELECT r.id AS parentId,COUNT(e.id) AS count,
+           json_group_array(json_array(e.id,e.name,e.kind,e.thumbnailKey IS NOT NULL,
+             e.deletedAt IS NULL OR e.trashRootId=r.trashRootId))
+             FILTER (WHERE r.hasStoredCover=0 AND (e.kind='directory' OR e.thumbnailKey IS NOT NULL)) AS candidates
+         FROM roots r LEFT JOIN entries e ON e.parentId=r.id
+           AND e.deleting=0 AND (e.deletedAt IS NULL OR r.trashed=1)
+         GROUP BY r.id`
+          : `WITH frontier AS MATERIALIZED (
+          SELECT json_extract(value,'$.id') AS id,
             json_extract(value,'$.trashRootId') AS trashRootId FROM json_each(?)
-         ) SELECT e.parentId,json_group_array(json_array(e.id,e.name,e.kind,e.thumbnailKey IS NOT NULL${direct ? "" : " AND e.mimeType LIKE 'image/%'"},
+         ) SELECT e.parentId,json_group_array(json_array(e.id,e.name,e.kind,e.thumbnailKey IS NOT NULL AND e.mimeType LIKE 'image/%',
             e.deletedAt IS NULL OR e.trashRootId=f.trashRootId)) AS candidates
          FROM frontier f JOIN entries e ON e.parentId=f.id
-         WHERE e.deleting=0 AND (e.deletedAt IS NULL OR ${direct ? "f.trashed=1" : "e.trashRootId=f.trashRootId"})
-         AND (e.kind='directory' OR (e.thumbnailKey IS NOT NULL${direct ? "" : " AND e.mimeType LIKE 'image/%'"}))
+         WHERE e.deleting=0 AND (e.deletedAt IS NULL OR e.trashRootId=f.trashRootId)
+         AND (e.kind='directory' OR (e.thumbnailKey IS NOT NULL AND e.mimeType LIKE 'image/%'))
          GROUP BY e.parentId`,
         JSON.stringify(frontier),
       )
@@ -493,6 +494,7 @@ export class CatalogStore {
       for (const parent of frontier) {
         const group = groupsByParent.get(parent.id)
         if (!group) continue
+        if (group.count !== undefined) summaries.set(parent.id, { count: group.count, cover: null })
         const children = JSON.parse(group.candidates) as [
           id: string,
           name: string,
