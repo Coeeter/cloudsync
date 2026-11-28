@@ -30,7 +30,7 @@ import { Progress } from "@cloudsync/ui/components/progress"
 import { Await, createFileRoute, Link } from "@tanstack/react-router"
 import { createServerOnlyFn } from "@tanstack/react-start"
 import { Exit, Schema } from "effect"
-import { AsyncResult, AtomRegistry } from "effect/unstable/reactivity"
+import { AsyncResult, AtomRegistry } from "effect/reactivity"
 import {
   BookOpen,
   ChevronLeft,

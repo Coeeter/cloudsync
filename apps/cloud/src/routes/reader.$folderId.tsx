@@ -1,6 +1,6 @@
 import type { Entry } from "@cloudsync/domain"
 import { createFileRoute, redirect } from "@tanstack/react-router"
-import { AsyncResult } from "effect/unstable/reactivity"
+import { AsyncResult } from "effect/reactivity"
 import { ArrowLeft } from "lucide-react"
 import { useEffect, useState } from "react"
 import { CheckingScreen, FolderLink, imageSource } from "../client/components"

@@ -1,6 +1,6 @@
 import { CloudSyncError, CloudSyncRpcs, MAX_UPLOAD_BATCH } from "@cloudsync/domain"
 import { Effect, Schema } from "effect"
-import type { Headers } from "effect/unstable/http"
+import type { Headers } from "effect/http"
 import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
 import { Archives } from "./services/archives"

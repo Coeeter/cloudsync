@@ -31,7 +31,7 @@
     "@tanstack/react-start": "1.168.58",
     "archiver": "8.0.0",
     "aws4fetch": "1.0.20",
-    "effect": "4.0.0-rc.117",
+    "effect": "4.1.4",
     "jose": "6.2.13",
     "lucide-react": "0.544.0",
     "pdfjs-dist": "6.4.299",

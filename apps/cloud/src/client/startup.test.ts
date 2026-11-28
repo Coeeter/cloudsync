@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test"
 import { Breadcrumb, DirectoryListing, Session } from "@cloudsync/domain"
 import { Effect } from "effect"
-import { AsyncResult, AtomRegistry } from "effect/unstable/reactivity"
+import { AsyncResult, AtomRegistry } from "effect/reactivity"
 import { folderAtom, registry, seedArchive, visit } from "./state"
 
 const originalFetch = globalThis.fetch

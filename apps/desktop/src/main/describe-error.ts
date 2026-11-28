@@ -1,5 +1,5 @@
-// RPC transport failures surface as "HttpError: " with an empty message, so the useful detail
-// (failure kind, HTTP status, socket errno) has to be collected from the cause chain.
+// An RPC transport failure's message names only the request, so the useful detail (failure
+// kind, HTTP status, socket errno) has to be collected from the cause chain.
 export function describe(cause: unknown): string {
   const parts: string[] = []
   let current: unknown = cause

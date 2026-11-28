@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-import { Rpc, RpcGroup } from "effect/unstable/rpc"
+import { Rpc, RpcGroup } from "effect/rpc"
 
 export const EntryKind = Schema.Literals(["file", "directory"])
 export type EntryKind = typeof EntryKind.Type

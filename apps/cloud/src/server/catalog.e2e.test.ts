@@ -7,8 +7,8 @@ import { promisify } from "node:util"
 import { createHash, randomUUID } from "node:crypto"
 import { CloudSyncRpcs, type Entry } from "@cloudsync/domain"
 import { type Effect, Layer, ManagedRuntime, Scope } from "effect"
-import { FetchHttpClient } from "effect/unstable/http"
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc"
+import { FetchHttpClient } from "effect/http"
+import { RpcClient, RpcSerialization } from "effect/rpc"
 const url = process.env.CLOUDSYNC_E2E_URL
 const enabled = !!url && ["localhost", "127.0.0.1"].includes(new URL(url).hostname)
 const runtime = ManagedRuntime.make(

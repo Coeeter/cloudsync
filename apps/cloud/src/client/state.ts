@@ -8,7 +8,7 @@ import {
   type Session,
 } from "@cloudsync/domain"
 import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema, Stream } from "effect"
-import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity"
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity"
 import {
   type ArchiveBootstrap,
   type BootstrapListing,

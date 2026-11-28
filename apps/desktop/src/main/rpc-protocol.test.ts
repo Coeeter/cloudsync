@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test"
 import { CloudSyncRpcs } from "@cloudsync/domain"
 import { Effect } from "effect"
-import { RpcClient } from "effect/unstable/rpc"
+import { RpcClient } from "effect/rpc"
 import { cloudRpcProtocol } from "./rpc-protocol"
 
 describe("cloudRpcProtocol", () => {

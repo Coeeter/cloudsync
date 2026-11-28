@@ -1,7 +1,7 @@
 import { CloudSyncRpcs } from "@cloudsync/domain"
 import { Layer, ManagedRuntime, Scope } from "effect"
-import { FetchHttpClient } from "effect/unstable/http"
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc"
+import { FetchHttpClient } from "effect/http"
+import { RpcClient, RpcSerialization } from "effect/rpc"
 import { localSql } from "./d1"
 const base = process.env.CLOUDSYNC_E2E_URL ?? "http://localhost:3310"
 const runtime = ManagedRuntime.make(

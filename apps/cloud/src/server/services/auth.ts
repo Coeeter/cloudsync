@@ -1,6 +1,6 @@
 import { CloudSyncError, Session } from "@cloudsync/domain"
 import { Context, Effect, Layer } from "effect"
-import type { Headers } from "effect/unstable/http"
+import type { Headers } from "effect/http"
 import { createRemoteJWKSet, type JWTVerifyGetKey, jwtVerify } from "jose"
 import { CloudConfig } from "../config"
 

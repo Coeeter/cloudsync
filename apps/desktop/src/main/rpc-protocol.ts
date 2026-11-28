@@ -1,6 +1,6 @@
 import { Layer } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc"
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
+import { RpcClient, RpcSerialization } from "effect/rpc"
 
 // The protocol's client already fails with HttpClientError, so this adds no new error type.
 const rejectNonOk = HttpClient.filterStatusOk as <E, R>(

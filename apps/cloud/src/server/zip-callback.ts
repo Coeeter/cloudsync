@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Database, type DatabaseError } from "@cloudsync/db"
 import { Effect, Redacted } from "effect"
-import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { authenticated } from "../shared/zip-protocol"
 import { CloudConfig } from "./config"
 import { now } from "./persistence/catalog"

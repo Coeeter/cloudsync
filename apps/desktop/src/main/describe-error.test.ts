@@ -1,9 +1,9 @@
 import { describe as suite, expect, it } from "bun:test"
 import { CloudSyncRpcs } from "@cloudsync/domain"
 import { Effect } from "effect"
-import { HttpClientError, HttpClientRequest } from "effect/unstable/http"
-import { HttpClientErrorSchema } from "effect/unstable/http/HttpClientError"
-import { RpcClient, RpcClientError } from "effect/unstable/rpc"
+import { HttpClientError, HttpClientRequest } from "effect/http"
+import { HttpClientErrorSchema } from "effect/http/HttpClientError"
+import { RpcClient, RpcClientError } from "effect/rpc"
 import { describe, httpStatus } from "./describe-error"
 import { cloudRpcProtocol } from "./rpc-protocol"
 
@@ -19,7 +19,6 @@ suite("describe", () => {
     const error = new RpcClientError.RpcClientError({
       reason: HttpClientErrorSchema.fromHttpClientError(transport),
     })
-    expect(error.message).toBe("HttpError: ")
     const text = describe(error)
     expect(text).toContain("TransportError")
     expect(text).toContain("UND_ERR_SOCKET")

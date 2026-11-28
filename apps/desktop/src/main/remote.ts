@@ -20,8 +20,8 @@ import {
   Schedule,
   Schema,
 } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/unstable/http"
-import { RpcClient, type RpcClientError } from "effect/unstable/rpc"
+import { HttpClient, HttpClientRequest } from "effect/http"
+import { RpcClient, type RpcClientError } from "effect/rpc"
 import { DesktopConfig } from "./config"
 import { describe, httpStatus } from "./describe-error"
 import { cloudRpcProtocol } from "./rpc-protocol"

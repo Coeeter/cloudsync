@@ -1,5 +1,5 @@
 import { Effect } from "effect"
-import { Atom, AtomRegistry } from "effect/unstable/reactivity"
+import { Atom, AtomRegistry } from "effect/reactivity"
 import type { DesktopSnapshot } from "../../main"
 
 const empty: DesktopSnapshot = {

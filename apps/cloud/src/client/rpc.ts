@@ -1,13 +1,8 @@
 import { CloudSyncRpcs } from "@cloudsync/domain"
 import { Effect, Layer } from "effect"
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientRequest,
-  HttpClientResponse,
-} from "effect/unstable/http"
-import { AtomRpc } from "effect/unstable/reactivity"
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { AtomRpc } from "effect/reactivity"
+import { RpcClient, RpcSerialization } from "effect/rpc"
 
 export class CloudSync extends AtomRpc.Service<CloudSync>()("cloudsync/client/CloudSync", {
   group: CloudSyncRpcs,

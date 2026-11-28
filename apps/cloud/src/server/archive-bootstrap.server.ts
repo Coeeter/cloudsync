@@ -1,7 +1,7 @@
 import { CloudSyncError, Session } from "@cloudsync/domain"
 import { getRequest, getResponseHeaders } from "@tanstack/react-start/server"
 import { Cause, Effect, Result, Schema } from "effect"
-import { Cookies, Headers, HttpServerResponse } from "effect/unstable/http"
+import { Cookies, Headers, HttpServerResponse } from "effect/http"
 import {
   BootstrapListing,
   type DeferredArchiveBootstrap,

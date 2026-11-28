@@ -1,12 +1,7 @@
 import { completeDirectUpload, type PreparedUpload } from "@cloudsync/core"
 import type { Entry, UploadTicket, ObjectUploadTicket } from "@cloudsync/domain"
 import { Effect, Schema } from "effect"
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientRequest,
-  HttpClientResponse,
-} from "effect/unstable/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { CloudSync } from "./rpc"
 import { createBrowserPreviews } from "./previews"
 

@@ -2,7 +2,7 @@ import handler, { createServerEntry } from "@tanstack/react-start/server-entry"
 import { maintenance } from "./server/maintenance"
 import { RoutesLive, ServicesLive, servicesMemoMap } from "./server/layers"
 import { Context, Effect } from "effect"
-import { HttpRouter } from "effect/unstable/http"
+import { HttpRouter } from "effect/http"
 
 // The RPC client appends a slash. Handle it directly: redirecting a large streaming POST
 // causes Wrangler's proxy to lose the request body.
