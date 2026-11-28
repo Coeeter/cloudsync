@@ -19,6 +19,7 @@ import {
 import { Array as Arr, Context, Effect, Layer, Schema } from "effect"
 import { invalidInput, notFound } from "../errors"
 import {
+  adoptCovers,
   CatalogStore,
   type EntryRow,
   type DirectorySummary,
@@ -515,6 +516,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
                       ] as const,
                     ]
                   : [store.insert(saved)]),
+                adoptCovers([row.id]),
                 [
                   "UPDATE uploads SET status='finalized',entryId=?,updatedAt=? WHERE id=?",
                   row.id,

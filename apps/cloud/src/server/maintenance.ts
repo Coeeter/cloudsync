@@ -105,10 +105,4 @@ export const maintenance = Effect.gen(function* () {
   yield* database.execute("maintenance.metadata", (db) =>
     db.run("DELETE FROM entries WHERE deleting=1"),
   )
-  yield* refreshSummaries
 })
-
-export const refreshSummaries = Effect.gen(function* () {
-  const database = yield* Database
-  yield* database.execute("summaries.refresh", (db) => new CatalogStore(db).refreshSummaries())
-}).pipe(Effect.ignore)

@@ -2,19 +2,23 @@ import { afterEach, expect, it } from "bun:test"
 import { Database } from "bun:sqlite"
 import { readdirSync, readFileSync } from "node:fs"
 import { Sqlite, type SqlValue, type Statement } from "@cloudsync/db"
-import { CatalogStore } from "./catalog"
+import { adoptCovers, CatalogStore, makeEntry } from "./catalog"
 
 const databases: Database[] = []
 afterEach(() => {
   for (const db of databases.splice(0)) db.close()
 })
 
-function fixture() {
+const migrations = new URL("../../../../../packages/db/migrations/", import.meta.url)
+const migration = (file: string) => readFileSync(new URL(file, migrations), "utf8")
+
+function fixture(until?: string) {
   const db = new Database(":memory:")
   databases.push(db)
-  const migrations = new URL("../../../../../packages/db/migrations/", import.meta.url)
-  for (const file of readdirSync(migrations).sort())
-    db.exec(readFileSync(new URL(file, migrations), "utf8"))
+  for (const file of readdirSync(migrations).sort()) {
+    if (until && file >= until) break
+    db.exec(migration(file))
+  }
   const queries: { sql: string; rows: number }[] = []
   class LocalSqlite extends Sqlite {
     override async all<A>(sql: string, ...values: SqlValue[]): Promise<A[]> {
@@ -86,149 +90,185 @@ it("preserves Unicode case matching and treats SQL wildcard characters literally
   expect(await store.paths("_200%")).toEqual([])
 })
 
-it("batches counts and stops cover traversal at the nearest matching level", async () => {
-  const { store, add, db, queries } = fixture()
-  add("a", null, "A")
-  add("b", null, "B")
-  add("a-child", "a", "Nested")
-  add("a-cover", "a-child", "image2.png", "file")
-  add("a-later", "a-child", "image10.png", "file")
-  add("a-deep", "a-child", "Deeper")
-  for (let i = 0; i < 2000; i++) add(`deep${i}`, "a-deep", `${i}.png`, "file")
-  add("b-cover", "b", "direct.png", "file")
-  db.run("UPDATE entries SET thumbnailKey='cover-'||id,mimeType='image/png' WHERE kind='file'")
-  db.run("UPDATE entries SET thumbnailKey='directory-cover' WHERE id='a-deep'")
-  const a = await store.visible("a")
-  const roots = [a, await store.visible("b")]
-  queries.length = 0
-  await store.computeSummaries([a])
-  expect(queries.reduce((sum, q) => sum + q.rows, 0)).toBeLessThan(15)
-  queries.length = 0
-  const summaries = await store.computeSummaries(roots)
-  expect(summaries.get("a")).toEqual({ count: 1, cover: "cover-a-cover" })
-  expect(summaries.get("b")).toEqual({ count: 1, cover: "cover-b-cover" })
-  expect(queries.length).toBe(3)
-  expect(queries.reduce((sum, q) => sum + q.rows, 0)).toBeLessThan(15)
-
-  const covered = await store.visible("a-deep")
-  queries.length = 0
-  expect(await store.computeSummaries([covered])).toEqual(
-    new Map([["a-deep", { count: 2000, cover: null }]]),
-  )
-  expect(queries).toHaveLength(1)
-})
-
-it("serves cached summaries until a write anywhere below the folder invalidates them", async () => {
-  const { store, add, db, queries } = fixture()
-  add("root", null, "Root")
-  add("other", null, "Other")
-  add("mid", "root", "Mid")
-  add("leaf", "mid", "Leaf")
-  add("late", "leaf", "b.png", "file")
-  db.run("UPDATE entries SET thumbnailKey='thumb-'||id,mimeType='image/png' WHERE kind='file'")
-  const rows = async () => [await store.visible("root"), await store.visible("other")]
-  const read = async () => Object.fromEntries(await store.summaries(await rows()))
-  expect(await read()).toEqual({
-    root: { count: 1, cover: "thumb-late" },
-    other: { count: 0, cover: null },
-  })
-  const listed = await rows()
-  queries.length = 0
-  await store.summaries(listed)
-  expect(queries).toHaveLength(1)
-
-  add("early", "leaf", "a.png", "file")
-  db.run("UPDATE entries SET thumbnailKey='thumb-early',mimeType='image/png' WHERE id='early'")
-  expect((await read()).root).toEqual({ count: 1, cover: "thumb-early" })
-
-  db.run("UPDATE entries SET parentId='other' WHERE id='mid'")
-  expect(await read()).toEqual({
-    root: { count: 0, cover: null },
-    other: { count: 1, cover: "thumb-early" },
-  })
-
-  db.run("UPDATE entries SET deleting=1 WHERE id IN ('early','late')")
-  db.run("DELETE FROM entries WHERE deleting=1")
-  expect((await read()).other).toEqual({ count: 1, cover: null })
-})
-
-it("rebuilds invalidated cached summaries after a write so the next read is warm", async () => {
-  const { store, add, db, queries } = fixture()
-  add("root", null, "Root")
-  add("leaf", "root", "Leaf")
-  add("unviewed", null, "Unviewed")
-  await store.summaries([await store.visible("root")])
-  add("photo", "leaf", "a.png", "file")
-  add("other", "unviewed", "b.png", "file")
-  db.run("UPDATE entries SET thumbnailKey='thumb-'||id,mimeType='image/png' WHERE kind='file'")
-  // A mutation's response summarizes the entry it returns, which consumes the dirty markers
-  // before the background refresh runs.
-  await store.summaries([await store.visible("leaf")])
-  await store.refreshSummaries(0)
-  expect(
-    db.query("SELECT id,count,cover,stale FROM directory_summaries ORDER BY id").all(),
-  ).toEqual([
-    { id: "leaf", count: 1, cover: "thumb-photo", stale: 0 },
-    { id: "root", count: 1, cover: "thumb-photo", stale: 0 },
-  ])
-  const root = await store.visible("root")
-  queries.length = 0
-  expect((await store.summaries([root])).get("root")).toEqual({ count: 1, cover: "thumb-photo" })
-  expect(queries).toHaveLength(1)
-})
-
-it("skips the background rebuild while writes are still arriving", async () => {
-  const { store, add, db } = fixture()
-  add("root", null, "Root")
-  await store.summaries([await store.visible("root")])
-  add("first", "root", "1.txt", "file")
-  const refreshing = store.refreshSummaries(20)
-  add("second", "root", "2.txt", "file")
-  await refreshing
-  expect(db.query("SELECT count,stale FROM directory_summaries").get()).toEqual({
-    count: 0,
-    stale: 0,
-  })
-  await store.refreshSummaries(0)
-  expect(db.query("SELECT count,stale FROM directory_summaries").get()).toEqual({
-    count: 2,
-    stale: 0,
-  })
-})
-
-it("does not cache a summary computed while the catalog changed", async () => {
-  const { store, add, db } = fixture()
-  add("root", null, "Root")
-  const compute = store.computeSummaries.bind(store)
-  store.computeSummaries = async (directories) => {
-    const result = await compute(directories)
-    add("racer", "root", "racer.txt", "file")
-    return result
+// Checks the stored stats of every active folder against the catalog itself: the count matches a
+// live count, and the cover is set exactly when a thumbnail exists below, pointing at one of them.
+function checkStats(db: Database) {
+  const folders = db
+    .query(
+      `SELECT d.id,s.childCount,s.coverId,
+         (SELECT COUNT(*) FROM entries e WHERE e.parentId=d.id AND e.deletedAt IS NULL AND e.deleting=0) AS live
+       FROM entries d JOIN directory_stats s ON s.id=d.id
+       WHERE d.kind='directory' AND d.deletedAt IS NULL AND d.deleting=0`,
+    )
+    .all() as { id: string; childCount: number; coverId: string | null; live: number }[]
+  const descendants = (id: string) =>
+    db
+      .query(
+        `WITH RECURSIVE tree(id) AS (SELECT id FROM entries WHERE parentId=? AND deletedAt IS NULL AND deleting=0
+         UNION SELECT e.id FROM entries e JOIN tree t ON e.parentId=t.id WHERE e.deletedAt IS NULL AND e.deleting=0)
+         SELECT e.id FROM tree t JOIN entries e ON e.id=t.id WHERE e.thumbnailKey IS NOT NULL`,
+      )
+      .all(id)
+      .map((row) => (row as { id: string }).id)
+  for (const folder of folders) {
+    expect({ id: folder.id, count: folder.childCount }).toEqual({
+      id: folder.id,
+      count: folder.live,
+    })
+    const candidates = descendants(folder.id)
+    if (candidates.length) expect(candidates).toContain(folder.coverId as string)
+    else expect({ id: folder.id, cover: folder.coverId }).toEqual({ id: folder.id, cover: null })
   }
-  expect((await store.summaries([await store.visible("root")])).get("root")?.count).toBe(0)
-  expect(db.query("SELECT COUNT(*) AS n FROM directory_summaries").get()).toEqual({ n: 0 })
+}
+
+it("keeps counts and covers exact through random catalog operations", async () => {
+  for (let seed = 1; seed <= 60; seed++) {
+    const { store, db } = fixture()
+    let state = seed
+    const random = (n: number) => {
+      state = (state * 1103515245 + 12345) % 2147483648
+      return (state >>> 8) % n
+    }
+    const pick = (sql: string) => {
+      const rows = db.query(sql).all() as { id: string; parentId: string | null }[]
+      return rows.length ? rows[random(rows.length)] : undefined
+    }
+    const activeFolder = () =>
+      pick(
+        "SELECT id,parentId FROM entries WHERE kind='directory' AND deletedAt IS NULL AND deleting=0",
+      )
+    const finalize = async (parentId: string | null, thumbnail: boolean) => {
+      const row = makeEntry({
+        parentId,
+        name: await store.name(parentId, `f${random(100)}.png`),
+        kind: "file",
+        mimeType: "image/png",
+        thumbnailKey: thumbnail ? `thumb-${random(1_000_000)}` : null,
+      })
+      await store.db.batch([store.insert(row), adoptCovers([row.id])])
+    }
+    for (let step = 0; step < 120; step++) {
+      const folder = activeFolder()
+      const target = folder?.id ?? null
+      const entry = pick("SELECT id,parentId FROM entries WHERE deletedAt IS NULL AND deleting=0")
+      const trashed = pick(
+        "SELECT id,parentId FROM entries WHERE trashRootId=id AND deletedAt IS NOT NULL AND deleting=0",
+      )
+      try {
+        switch (random(10)) {
+          case 0:
+          case 1:
+            await store.createDirectory(target, `d${random(1_000_000)}`)
+            break
+          case 2:
+          case 3:
+            await finalize(target, random(3) > 0)
+            break
+          case 4: {
+            const plain = pick(
+              "SELECT id,parentId FROM entries WHERE kind='file' AND thumbnailKey IS NULL AND deletedAt IS NULL AND deleting=0",
+            )
+            if (plain)
+              await store.db.batch([
+                ["UPDATE entries SET thumbnailKey='late' WHERE id=?", plain.id],
+                adoptCovers([plain.id]),
+              ])
+            break
+          }
+          case 5:
+            if (entry) await store.relocate(entry.id, undefined, target)
+            break
+          case 6:
+            if (entry) await store.trash(entry.id)
+            break
+          case 7:
+            if (trashed) await store.restore(trashed.id)
+            break
+          case 8:
+            if (entry) await store.bulk([entry.id], random(2) ? "move" : "trash", target)
+            break
+          case 9:
+            if (trashed) {
+              await store.bulk([trashed.id], random(2) ? "restore" : "delete")
+              db.run("DELETE FROM entries WHERE deleting=1")
+            }
+            break
+        }
+      } catch (error) {
+        if (!String(error).includes("cannot be moved inside itself")) throw error
+      }
+      checkStats(db)
+    }
+  }
 })
 
-it("keeps direct cover precedence, empty folders and trash visibility", async () => {
-  const { store, add, db } = fixture()
+it("backfills counts and covers for an existing catalog", () => {
+  const { db, add } = fixture("0007")
   add("root", null, "Root")
   add("empty", null, "Empty")
-  add("dir-cover", "root", "Folder")
-  add("file-cover", "root", "0.png", "file")
-  db.run("UPDATE entries SET thumbnailKey='directory-cover' WHERE id='dir-cover'")
-  db.run("UPDATE entries SET thumbnailKey='file-cover',mimeType='image/png' WHERE id='file-cover'")
-  expect(await store.summary(await store.visible("root"))).toEqual({
-    count: 2,
-    cover: "directory-cover",
+  add("mid", "root", "Mid")
+  add("deep", "mid", "Deep")
+  add("photo", "deep", "a.png", "file")
+  add("gone", "root", "gone.png", "file")
+  add("plain", "root", "notes.txt", "file")
+  db.run("UPDATE entries SET thumbnailKey='thumb-'||id WHERE id IN ('photo','gone')")
+  db.run("UPDATE entries SET deletedAt='now',trashRootId='gone' WHERE id='gone'")
+  db.exec(migration("0007_directory_stats.sql"))
+  checkStats(db)
+  expect(db.query("SELECT coverId FROM directory_stats WHERE id='root'").get()).toEqual({
+    coverId: "photo",
   })
-  expect(await store.summary(await store.visible("empty"))).toEqual({ count: 0, cover: null })
-  db.run("UPDATE entries SET deletedAt='now',trashRootId='dir-cover' WHERE id='dir-cover'")
-  expect(await store.summary(await store.visible("root"))).toEqual({
-    count: 1,
-    cover: "file-cover",
-  })
-  db.run("UPDATE entries SET deletedAt='now',trashRootId='root' WHERE id='root' OR parentId='root'")
-  const trashedRoot = await store.row("root")
-  if (!trashedRoot) throw new Error("Fixture root missing")
-  expect(await store.summary(trashedRoot)).toEqual({ count: 2, cover: "directory-cover" })
+})
+
+it("touches only the chain above an upload and skips repair when the cover stays", async () => {
+  const { store, db, add, queries } = fixture()
+  add("root", null, "Root")
+  add("mid", "root", "Mid")
+  add("leaf", "mid", "Leaf")
+  const first = makeEntry({ parentId: "leaf", name: "1.png", kind: "file", thumbnailKey: "t1" })
+  await store.db.batch([store.insert(first), adoptCovers([first.id])])
+  for (let i = 0; i < 300; i++) add(`bulk${i}`, "leaf", `${i + 2}.png`, "file")
+  db.run("UPDATE entries SET thumbnailKey='t-'||id WHERE id LIKE 'bulk%'")
+  const covers = () => db.query("SELECT id,coverId FROM directory_stats ORDER BY id").all()
+  expect(covers()).toEqual([
+    { id: "leaf", coverId: first.id },
+    { id: "mid", coverId: first.id },
+    { id: "root", coverId: first.id },
+  ])
+
+  queries.length = 0
+  await store.trash("bulk7")
+  expect(queries.reduce((sum, query) => sum + query.rows, 0)).toBeLessThan(15)
+  expect(covers()).toEqual([
+    { id: "leaf", coverId: first.id },
+    { id: "mid", coverId: first.id },
+    { id: "root", coverId: first.id },
+  ])
+
+  await store.trash(first.id)
+  const replacement = (covers()[0] as { coverId: string }).coverId
+  expect(replacement).toStartWith("bulk")
+  expect(covers()).toEqual([
+    { id: "leaf", coverId: replacement },
+    { id: "mid", coverId: replacement },
+    { id: "root", coverId: replacement },
+  ])
+  checkStats(db)
+})
+
+it("summarizes stored counts and covers, and counts trashed folders live", async () => {
+  const { store, add, db } = fixture()
+  add("root", null, "Root")
+  add("a", "root", "a.png", "file")
+  add("b", "root", "b.txt", "file")
+  db.run("UPDATE entries SET thumbnailKey='thumb-a' WHERE id='a'")
+  await store.db.batch([adoptCovers(["a"])])
+  const root = await store.visible("root")
+  expect(await store.summary(root)).toEqual({ count: 2, cover: "thumb-a" })
+  await store.trash("root")
+  const trashed = await store.row("root")
+  if (!trashed) throw new Error("Fixture root missing")
+  expect(await store.summary(trashed)).toEqual({ count: 2, cover: "thumb-a" })
+  await store.restore("root")
+  expect(await store.summary(await store.visible("root"))).toEqual({ count: 2, cover: "thumb-a" })
 })

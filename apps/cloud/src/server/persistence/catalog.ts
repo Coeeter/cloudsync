@@ -49,6 +49,30 @@ export const PATHS = `WITH RECURSIVE paths AS (
  UNION ALL SELECT e.*,p.path||'/'||e.name FROM entries e JOIN paths p ON e.parentId=p.id WHERE e.deletedAt IS NULL AND e.deleting=0
 )`
 
+/**
+ * Offers each active entry's cover (itself if it has a thumbnail, else a folder's own cover) to
+ * its parent and every ancestor that has no cover yet. Ancestors that already have one keep it,
+ * so this touches only the chain above each entry.
+ */
+export const adoptCovers = (ids: ReadonlyArray<string>): Statement => [
+  `WITH RECURSIVE src(id,parentId,cover) AS (
+     SELECT e.id,e.parentId,coalesce(CASE WHEN e.thumbnailKey IS NOT NULL THEN e.id END,s.coverId)
+     FROM entries e LEFT JOIN directory_stats s ON s.id=e.id
+     WHERE e.id IN (SELECT value FROM json_each(?)) AND e.deletedAt IS NULL AND e.deleting=0
+   ), up(id,cover) AS (
+     SELECT parentId,cover FROM src WHERE parentId IS NOT NULL AND cover IS NOT NULL
+     UNION SELECT e.parentId,u.cover FROM entries e JOIN up u ON e.id=u.id
+     WHERE e.parentId IS NOT NULL
+   ) UPDATE directory_stats SET coverId=(SELECT cover FROM up WHERE up.id=directory_stats.id LIMIT 1)
+   WHERE coverId IS NULL AND id IN (SELECT id FROM up)`,
+  JSON.stringify(ids),
+]
+
+const chunks = <A>(items: ReadonlyArray<A>, size = 500) =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, index) =>
+    items.slice(index * size, index * size + size),
+  )
+
 export async function retry<A>(operation: () => Promise<A>): Promise<A> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -151,7 +175,7 @@ export class CatalogStore {
     requestedName?: string,
     destination?: string | null,
   ): Promise<EntryRow> {
-    return retry(async () => {
+    const moved = await retry(async () => {
       const revision = await this.db.revision()
       const row = await this.visible(id)
       const parentId = destination === undefined ? row.parentId : destination
@@ -169,12 +193,19 @@ export class CatalogStore {
           updatedAt,
           id,
         ],
+        ...(parentId === row.parentId ? [] : [adoptCovers([id])]),
       ])
-      return { ...row, parentId, name, normalizedName: normalize(name), updatedAt }
+      return {
+        previousParentId: row.parentId,
+        row: { ...row, parentId, name, normalizedName: normalize(name), updatedAt },
+      }
     })
+    if (moved.previousParentId !== moved.row.parentId)
+      await this.releaseCovers([moved.previousParentId])
+    return moved.row
   }
   async trash(id: string) {
-    await retry(async () => {
+    const row = await retry(async () => {
       const revision = await this.db.revision()
       const row = await this.visible(id)
       const date = now()
@@ -190,6 +221,7 @@ export class CatalogStore {
       ])
       return row
     })
+    await this.releaseCovers([row.parentId])
   }
   async restore(id: string): Promise<EntryRow> {
     return retry(async () => {
@@ -242,6 +274,11 @@ export class CatalogStore {
           date,
           id,
         ],
+        // Items trashed separately before this folder was share its trash root and return too,
+        // so every returning thumbnail is offered, not just the folder's own cover.
+        ...chunks([id, ...rows.filter((row) => row.thumbnailKey).map((row) => row.id)]).map(
+          adoptCovers,
+        ),
       ])
       return {
         ...root,
@@ -285,7 +322,7 @@ export class CatalogStore {
     return statements
   }
   async bulk(ids: readonly string[], action: BulkAction, destination?: string | null) {
-    return retry(async () => {
+    const result = await retry(async () => {
       const revision = await this.db.revision()
       const roots = await this.roots(ids, true)
       const found = new Set(roots.flatMap((r) => r.covered))
@@ -308,7 +345,11 @@ export class CatalogStore {
       })
       const statements: Statement[] = []
       let succeeded = eligible.flatMap((r) => r.covered)
+      // Folders that entries leave need their covers checked once the change commits.
+      const vacated: (string | null)[] = []
+      const returning: string[] = []
       if (action === "trash") {
+        vacated.push(...eligible.map((r) => r.row.parentId))
         const date = now()
         for (let start = 0; start < eligible.length; start += 500) {
           const batch = JSON.stringify(eligible.slice(start, start + 500).map((r) => r.row.id))
@@ -376,6 +417,7 @@ export class CatalogStore {
           succeeded = moved.flatMap((r) => r.covered)
           for (const { row } of moved) {
             if (row.parentId === destination) continue
+            vacated.push(row.parentId)
             const name = claimName(destination, row.name)
             changes.push({
               id: row.id,
@@ -400,6 +442,7 @@ export class CatalogStore {
             return valid
           }
           const rootIds = new Set(eligible.map((r) => r.row.id))
+          returning.push(...rootIds)
           for (const { row } of eligible) {
             const parentId = parentVisible(row.originalParentId) ? row.originalParentId : null
             const name = claimName(parentId, row.name)
@@ -408,9 +451,10 @@ export class CatalogStore {
           for (let start = 0; start < eligible.length; start += 500) {
             const batch = JSON.stringify(eligible.slice(start, start + 500).map((r) => r.row.id))
             const members = await this.db.all<EntryRow>(
-              "SELECT id,parentId,name,kind FROM entries WHERE trashRootId IN (SELECT value FROM json_each(?)) AND deleting=0",
+              "SELECT id,parentId,name,kind,thumbnailKey FROM entries WHERE trashRootId IN (SELECT value FROM json_each(?)) AND deleting=0",
               batch,
             )
+            returning.push(...members.filter((row) => row.thumbnailKey).map((row) => row.id))
             for (const row of members.sort(compareEntries)) {
               if (rootIds.has(row.id)) continue
               const name = claimName(row.parentId, row.name)
@@ -438,173 +482,90 @@ export class CatalogStore {
               now(),
               JSON.stringify(eligible.slice(start, start + 500).map((r) => r.row.id)),
             ])
+        statements.push(
+          ...chunks(action === "move" ? changes.map((change) => change.id) : returning).map(
+            adoptCovers,
+          ),
+        )
       }
       if (statements.length) await this.db.commit(revision, statements)
-      return { succeeded, failed }
+      return { succeeded, failed, vacated }
     })
+    await this.releaseCovers(result.vacated)
+    return { succeeded: result.succeeded, failed: result.failed }
   }
   async summary(directory: EntryRow): Promise<DirectorySummary> {
     return (await this.summaries([directory])).get(directory.id) ?? { count: 0, cover: null }
   }
+  /** Reads stored counts and covers; trash views count a trashed folder's children live. */
   async summaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
-    // Trash views count trashed children, so only active folders share the cache.
-    const active = directories.filter((row) => !row.deletedAt && !row.deleting)
-    const trashed = directories.filter((row) => row.deletedAt || row.deleting)
-    if (!active.length) return this.computeSummaries(trashed)
-    await this.markStaleSummaries()
-    const cached = await this.db.all<{
-      id: string
-      count: number | null
-      cover: string | null
-      revision: number
-    }>(
-      `SELECT j.value AS id,s.count,s.cover,(SELECT value FROM revision WHERE id=1) AS revision
-       FROM json_each(?) j LEFT JOIN directory_summaries s ON s.id=j.value AND s.stale=0`,
-      JSON.stringify(active.map((row) => row.id)),
-    )
-    const summaries = new Map<string, DirectorySummary>()
-    for (const row of cached)
-      if (row.count !== null) summaries.set(row.id, { count: row.count, cover: row.cover })
-    const missing = active.filter((row) => !summaries.has(row.id))
-    if (!missing.length && !trashed.length) return summaries
-    const computed = await this.computeSummaries([...missing, ...trashed])
-    for (const [id, summary] of computed) summaries.set(id, summary)
-    if (missing.length)
-      // A write during the computation changes the revision; storing its result could then
-      // outlive the dirty marker that a concurrent reader already cleared.
-      await this.db.run(
-        `INSERT OR REPLACE INTO directory_summaries(id,count,cover,stale)
-         SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),0
-         FROM json_each(?) WHERE (SELECT value FROM revision WHERE id=1)=?`,
-        JSON.stringify(
-          missing.map((row) => {
-            const summary = computed.get(row.id) ?? { count: 0, cover: null }
-            return [row.id, summary.count, summary.cover]
-          }),
-        ),
-        cached[0]?.revision ?? -1,
-      )
-    return summaries
-  }
-  /** Marks the cached summaries of changed folders and their ancestors stale. */
-  async markStaleSummaries() {
-    await this.db.batch([
-      [
-        `WITH RECURSIVE stale(id) AS (
-          SELECT id FROM directory_summaries_dirty UNION
-          SELECT e.parentId FROM entries e JOIN stale s ON e.id=s.id WHERE e.parentId IS NOT NULL
-        ) UPDATE directory_summaries SET stale=1 WHERE id IN (SELECT id FROM stale)`,
-      ],
-      ["DELETE FROM directory_summaries_dirty"],
-    ])
-  }
-  /** Recomputes stale cached summaries, so the next listing after a write reads them warm. */
-  async refreshSummaries(quietMs = 3000) {
-    // Uploads arrive in bursts. A rebuild during one is discarded by the revision check when it
-    // is stored, and its subtree queries starved upload finalization of D1 time.
-    const before = await this.db.revision()
-    if (quietMs) await new Promise((resolve) => setTimeout(resolve, quietMs))
-    if ((await this.db.revision()) !== before) return
-    await this.markStaleSummaries()
-    await this.db.run(
-      `DELETE FROM directory_summaries WHERE stale=1 AND NOT EXISTS (
-        SELECT 1 FROM entries e WHERE e.id=directory_summaries.id AND e.kind='directory'
-        AND e.deletedAt IS NULL AND e.deleting=0)`,
-    )
-    const stale = await this.db.all<EntryRow>(
-      `SELECT e.* FROM directory_summaries s INDEXED BY directory_summaries_stale
-       JOIN entries e ON e.id=s.id WHERE s.stale=1 LIMIT 200`,
-    )
-    if (stale.length) await this.summaries(stale)
-  }
-  async computeSummaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
     const summaries = new Map<string, DirectorySummary>()
     if (!directories.length) return summaries
-    let frontier = directories.map((row) => ({
-      id: row.id,
-      rootId: row.id,
-      path: "",
-      trashed: !!row.deletedAt,
-      hasStoredCover: !!row.thumbnailKey,
-      trashRootId: row.trashRootId,
-    }))
-    const covers = new Map<
-      string,
-      { id: string; name: string; kind: EntryRow["kind"]; path: string }
-    >()
-    let direct = true
-    while (frontier.length) {
-      // Count direct children alongside their cover candidates. Deeper levels only need
-      // candidates, and return compact tuples without thumbnail keys or full paths.
-      const groups = await this.db.all<{ parentId: string; count?: number; candidates: string }>(
-        direct
-          ? `WITH roots AS MATERIALIZED (
-          SELECT json_extract(value,'$.id') AS id,json_extract(value,'$.trashed') AS trashed,
-            json_extract(value,'$.trashRootId') AS trashRootId,
-            json_extract(value,'$.hasStoredCover') AS hasStoredCover FROM json_each(?)
-         ) SELECT r.id AS parentId,COUNT(e.id) AS count,
-           json_group_array(json_array(e.id,e.name,e.kind,e.thumbnailKey IS NOT NULL,
-             e.deletedAt IS NULL OR e.trashRootId=r.trashRootId))
-             FILTER (WHERE r.hasStoredCover=0 AND (e.kind='directory' OR e.thumbnailKey IS NOT NULL)) AS candidates
-         FROM roots r LEFT JOIN entries e ON e.parentId=r.id
-           AND e.deleting=0 AND (e.deletedAt IS NULL OR r.trashed=1)
-         GROUP BY r.id`
-          : `WITH frontier AS MATERIALIZED (
-          SELECT json_extract(value,'$.id') AS id,
-            json_extract(value,'$.trashRootId') AS trashRootId FROM json_each(?)
-         ) SELECT e.parentId,json_group_array(json_array(e.id,e.name,e.kind,e.thumbnailKey IS NOT NULL AND e.mimeType LIKE 'image/%',
-            e.deletedAt IS NULL OR e.trashRootId=f.trashRootId)) AS candidates
-         FROM frontier f JOIN entries e ON e.parentId=f.id
-         WHERE e.deleting=0 AND (e.deletedAt IS NULL OR e.trashRootId=f.trashRootId)
-         AND (e.kind='directory' OR (e.thumbnailKey IS NOT NULL AND e.mimeType LIKE 'image/%'))
-         GROUP BY e.parentId`,
-        JSON.stringify(frontier),
-      )
-      const groupsByParent = new Map(groups.map((group) => [group.parentId, group]))
-      const next: typeof frontier = []
-      for (const parent of frontier) {
-        const group = groupsByParent.get(parent.id)
-        if (!group) continue
-        if (group.count !== undefined) summaries.set(parent.id, { count: group.count, cover: null })
-        const children = JSON.parse(group.candidates) as [
-          id: string,
-          name: string,
-          kind: EntryRow["kind"],
-          hasThumbnail: number,
-          canDescend: number,
-        ][]
-        for (const [id, name, kind, hasThumbnail, canDescend] of children) {
-          const candidate = { id, name, kind, path: parent.path + name }
-          if (hasThumbnail) {
-            const previous = covers.get(parent.rootId)
-            if (
-              !previous ||
-              (direct
-                ? compareEntries(candidate, previous)
-                : compareNames(candidate.path, previous.path)) < 0
-            )
-              covers.set(parent.rootId, candidate)
-          }
-          if (kind === "directory" && canDescend)
-            next.push({ ...parent, id, path: `${candidate.path}/` })
-        }
-      }
-      frontier = next.filter((row) => !covers.has(row.rootId))
-      direct = false
-    }
-    if (covers.size) {
-      const keys = await this.db.all<{ id: string; thumbnailKey: string }>(
-        "SELECT id,thumbnailKey FROM entries WHERE id IN (SELECT value FROM json_each(?))",
-        JSON.stringify([...covers.values()].map((row) => row.id)),
-      )
-      const byId = new Map(keys.map((row) => [row.id, row.thumbnailKey]))
-      for (const [rootId, cover] of covers)
-        summaries.set(rootId, {
-          count: summaries.get(rootId)?.count ?? 0,
-          cover: byId.get(cover.id) ?? null,
-        })
-    }
+    const rows = await this.db.all<{ id: string; count: number; cover: string | null }>(
+      `SELECT d.id,
+         CASE WHEN d.deletedAt IS NULL THEN coalesce(s.childCount,0) ELSE (
+           SELECT COUNT(*) FROM entries e INDEXED BY entries_parent
+           WHERE e.parentId=d.id AND e.deleting=0 AND e.trashRootId IS d.trashRootId) END AS count,
+         c.thumbnailKey AS cover
+       FROM json_each(?) j JOIN entries d ON d.id=j.value
+       LEFT JOIN directory_stats s ON s.id=d.id
+       LEFT JOIN entries c ON c.id=s.coverId AND c.deleting=0
+         AND (c.deletedAt IS NULL OR d.deletedAt IS NOT NULL)`,
+      JSON.stringify(directories.map((row) => row.id)),
+    )
+    for (const row of rows) summaries.set(row.id, { count: row.count, cover: row.cover })
     return summaries
+  }
+  /**
+   * Repairs the covers of these folders and their ancestors after entries left them: a cover
+   * that is no longer an active descendant is replaced by any direct child with a thumbnail, or
+   * else any child folder's cover. Folders whose cover is still valid are untouched.
+   */
+  async releaseCovers(parentIds: ReadonlyArray<string | null>) {
+    const ids = [...new Set(parentIds.filter((id): id is string => !!id))]
+    if (!ids.length) return
+    const chain = await this.db.all<{ id: string; depth: number; coverId: string | null }>(
+      `WITH RECURSIVE up(id,depth) AS (
+         SELECT value,0 FROM json_each(?)
+         UNION SELECT e.parentId,u.depth+1 FROM entries e JOIN up u ON e.id=u.id
+         WHERE e.parentId IS NOT NULL
+       ) SELECT u.id,max(u.depth) AS depth,s.coverId FROM up u
+       JOIN directory_stats s ON s.id=u.id GROUP BY u.id`,
+      JSON.stringify(ids),
+    )
+    const covers = [...new Set(chain.flatMap((row) => (row.coverId ? [row.coverId] : [])))]
+    const reached = new Set(
+      (
+        await this.db.all<{ cover: string; id: string }>(
+          `WITH RECURSIVE up(cover,id) AS (
+             SELECT id,parentId FROM entries
+             WHERE id IN (SELECT value FROM json_each(?)) AND deletedAt IS NULL AND deleting=0
+             UNION SELECT u.cover,e.parentId FROM entries e JOIN up u ON e.id=u.id
+             WHERE e.deletedAt IS NULL AND e.deleting=0 AND e.parentId IS NOT NULL
+           ) SELECT cover,id FROM up WHERE id IS NOT NULL`,
+          JSON.stringify(covers),
+        )
+      ).map((row) => `${row.cover}/${row.id}`),
+    )
+    const stale = chain
+      .filter((row) => row.coverId && !reached.has(`${row.coverId}/${row.id}`))
+      .sort((left, right) => left.depth - right.depth)
+    // Bottom-up in one transaction, so each folder can take a child folder's repaired cover.
+    await this.db.batch(
+      stale.map(
+        (row): Statement => [
+          `UPDATE directory_stats SET coverId=coalesce(
+           (SELECT id FROM entries WHERE parentId=?1 AND deletedAt IS NULL AND deleting=0
+            AND thumbnailKey IS NOT NULL LIMIT 1),
+           (SELECT s.coverId FROM entries e JOIN directory_stats s ON s.id=e.id
+            WHERE e.parentId=?1 AND e.deletedAt IS NULL AND e.deleting=0 AND s.coverId IS NOT NULL
+            LIMIT 1)
+         ) WHERE id=?1 AND coverId IS ?2`,
+          row.id,
+          row.coverId,
+        ],
+      ),
+    )
   }
   async paths(query: string, parentId: string | null = null) {
     const needle = normalize(query.trim())

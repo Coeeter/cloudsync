@@ -46,6 +46,37 @@ async function upload(
   expect(response.ok).toBe(true)
   return { ticket, entry: await call("upload.finalize", { uploadId: ticket.uploadId }) }
 }
+async function uploadImage(parentId: string | null, path: string) {
+  const bytes = new Uint8Array(
+    randomUUID()
+      .split("")
+      .map((c) => c.charCodeAt(0)),
+  )
+  const descriptor = {
+    size: bytes.length,
+    checksumSha256: createHash("sha256").update(bytes).digest("base64"),
+    mimeType: "image/webp" as const,
+  }
+  const ticket = await call("upload.begin", {
+    parentId,
+    relativePath: path,
+    size: bytes.length,
+    mimeType: "image/png",
+    checksumSha256: descriptor.checksumSha256,
+    modifiedAt: new Date().toISOString(),
+    previews: { version: 1, thumbnail: descriptor, preview: descriptor, isAnimated: null },
+  })
+  if (!ticket.previews) throw new Error("Missing preview upload tickets")
+  for (const object of [ticket, ticket.previews.thumbnail, ticket.previews.preview]) {
+    const response = await fetch(object.url, {
+      method: "PUT",
+      headers: object.headers,
+      body: bytes,
+    })
+    expect(response.ok).toBe(true)
+  }
+  return call("upload.finalize", { uploadId: ticket.uploadId })
+}
 let root: Entry
 const suite = enabled ? describe : describe.skip
 suite("Workers RPC with real local D1 and S3", () => {
@@ -113,6 +144,26 @@ suite("Workers RPC with real local D1 and S3", () => {
     expect(listing.entries.filter((e) => e.name === "Shared")).toHaveLength(1)
     expect(listing.entries[0]?.childCount).toBe(6)
   }, 30_000)
+  it("keeps folder counts and covers during a burst of image uploads and when the cover leaves", async () => {
+    const images = await Promise.all(
+      Array.from({ length: 64 }, (_, i) => uploadImage(root.id, `Covers/album/${i}.png`)),
+    )
+    const covers = (await call("catalog.list", { parentId: root.id })).entries.filter(
+      (e) => e.name === "Covers",
+    )
+    expect(covers[0]?.childCount).toBe(1)
+    expect(covers[0]?.thumbnailUrl).toBeTruthy()
+    const album = (await call("catalog.list", { parentId: covers[0]?.id as string })).entries[0]
+    expect(album?.childCount).toBe(64)
+    const path = (url: string | null | undefined) => (url ? new URL(url).pathname : null)
+    const cover = images.find((image) => path(image.thumbnailUrl) === path(album?.thumbnailUrl))
+    expect(cover).toBeDefined()
+    await call("catalog.trash", { id: cover?.id as string })
+    const after = (await call("catalog.list", { parentId: covers[0]?.id as string })).entries[0]
+    expect(after?.childCount).toBe(63)
+    expect(after?.thumbnailUrl).toBeTruthy()
+    expect(path(after?.thumbnailUrl)).not.toBe(path(cover?.thumbnailUrl))
+  }, 60_000)
   it("finalizes a burst of uploads into one new nested folder without conflicts", async () => {
     const results = await Promise.all(
       Array.from({ length: 48 }, (_, i) => upload(root.id, `Burst/2026-04/set/${i}.webp`)),
