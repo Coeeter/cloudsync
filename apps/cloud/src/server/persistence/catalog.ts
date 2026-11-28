@@ -499,11 +499,17 @@ export class CatalogStore {
     ])
   }
   /** Recomputes stale cached summaries, so the next listing after a write reads them warm. */
-  async refreshSummaries() {
+  async refreshSummaries(quietMs = 3000) {
+    // Uploads arrive in bursts. A rebuild during one is discarded by the revision check when it
+    // is stored, and its subtree queries starved upload finalization of D1 time.
+    const before = await this.db.revision()
+    if (quietMs) await new Promise((resolve) => setTimeout(resolve, quietMs))
+    if ((await this.db.revision()) !== before) return
     await this.markStaleSummaries()
     await this.db.run(
-      `DELETE FROM directory_summaries WHERE stale=1 AND id NOT IN (
-        SELECT id FROM entries WHERE kind='directory' AND deletedAt IS NULL AND deleting=0)`,
+      `DELETE FROM directory_summaries WHERE stale=1 AND NOT EXISTS (
+        SELECT 1 FROM entries e WHERE e.id=directory_summaries.id AND e.kind='directory'
+        AND e.deletedAt IS NULL AND e.deleting=0)`,
     )
     const stale = await this.db.all<EntryRow>(
       `SELECT e.* FROM directory_summaries s INDEXED BY directory_summaries_stale

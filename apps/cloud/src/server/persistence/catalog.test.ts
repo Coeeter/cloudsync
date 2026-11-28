@@ -164,7 +164,7 @@ it("rebuilds invalidated cached summaries after a write so the next read is warm
   // A mutation's response summarizes the entry it returns, which consumes the dirty markers
   // before the background refresh runs.
   await store.summaries([await store.visible("leaf")])
-  await store.refreshSummaries()
+  await store.refreshSummaries(0)
   expect(
     db.query("SELECT id,count,cover,stale FROM directory_summaries ORDER BY id").all(),
   ).toEqual([
@@ -175,6 +175,25 @@ it("rebuilds invalidated cached summaries after a write so the next read is warm
   queries.length = 0
   expect((await store.summaries([root])).get("root")).toEqual({ count: 1, cover: "thumb-photo" })
   expect(queries).toHaveLength(1)
+})
+
+it("skips the background rebuild while writes are still arriving", async () => {
+  const { store, add, db } = fixture()
+  add("root", null, "Root")
+  await store.summaries([await store.visible("root")])
+  add("first", "root", "1.txt", "file")
+  const refreshing = store.refreshSummaries(20)
+  add("second", "root", "2.txt", "file")
+  await refreshing
+  expect(db.query("SELECT count,stale FROM directory_summaries").get()).toEqual({
+    count: 0,
+    stale: 0,
+  })
+  await store.refreshSummaries(0)
+  expect(db.query("SELECT count,stale FROM directory_summaries").get()).toEqual({
+    count: 2,
+    stale: 0,
+  })
 })
 
 it("does not cache a summary computed while the catalog changed", async () => {
