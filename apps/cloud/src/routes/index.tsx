@@ -27,7 +27,7 @@ import {
 } from "@cloudsync/ui/components/dropdown-menu"
 import { Input } from "@cloudsync/ui/components/input"
 import { Progress } from "@cloudsync/ui/components/progress"
-import { createFileRoute, Link } from "@tanstack/react-router"
+import { Await, createFileRoute, Link } from "@tanstack/react-router"
 import { createServerOnlyFn } from "@tanstack/react-start"
 import { Exit, Schema } from "effect"
 import { AsyncResult, AtomRegistry } from "effect/unstable/reactivity"
@@ -63,7 +63,14 @@ import {
   useRef,
   useState,
 } from "react"
-import { CheckingScreen, FolderLink, imageSource } from "../client/components"
+import {
+  ArchiveSkeleton,
+  CheckingScreen,
+  entryGridClass,
+  FolderLink,
+  imageSource,
+  SkeletonEntries,
+} from "../client/components"
 import {
   activeEntryIdAtom,
   archiveDownloadsAtom,
@@ -137,17 +144,36 @@ export const Route = createFileRoute("/")({
 })
 
 function CloudSyncApp() {
-  const bootstrap = Route.useLoaderData()
-  const [archiveRegistry] = useState(() => {
-    const target = import.meta.env.SSR ? AtomRegistry.make() : registry
-    if (bootstrap) seedArchive(target, Schema.decodeSync(ArchiveBootstrap)(bootstrap))
-    return target
-  })
+  // Later client navigations return no bootstrap; keeping the first one keeps this tree mounted.
+  const loaderData = Route.useLoaderData()
+  const [bootstrap] = useState(loaderData)
+  const [archiveRegistry] = useState(() => (import.meta.env.SSR ? AtomRegistry.make() : registry))
   return (
     <ArchiveRegistryContext.Provider value={archiveRegistry}>
-      <Archive />
+      {!bootstrap ? (
+        <Archive />
+      ) : bootstrap.session === null ? (
+        <SeededArchive target={archiveRegistry} bootstrap={bootstrap} />
+      ) : (
+        <Await promise={bootstrap.listing} fallback={<ArchiveSkeleton layout="grid" />}>
+          {(listing) => (
+            <SeededArchive target={archiveRegistry} bootstrap={{ ...bootstrap, listing }} />
+          )}
+        </Await>
+      )}
     </ArchiveRegistryContext.Provider>
   )
+}
+
+function SeededArchive({
+  target,
+  bootstrap,
+}: {
+  target: AtomRegistry.AtomRegistry
+  bootstrap: typeof ArchiveBootstrap.Encoded
+}) {
+  useState(() => seedArchive(target, Schema.decodeSync(ArchiveBootstrap)(bootstrap)))
+  return <Archive />
 }
 
 function Archive() {
@@ -680,9 +706,11 @@ function FileBrowser() {
         </div>
       ) : null}
 
-      {entries.length > 0 ? (
+      {entries.length === 0 && !searching && !current.loaded && !current.error ? (
+        <SkeletonEntries layout="grid" />
+      ) : entries.length > 0 ? (
         <section
-          className="grid grid-cols-2 items-start gap-x-3 gap-y-4 sm:grid-cols-4 sm:gap-x-4 lg:grid-cols-6 lg:gap-x-6 lg:gap-y-7 2xl:grid-cols-8"
+          className={entryGridClass}
           aria-label={searching ? "Search results" : "Folder contents"}
         >
           {entries.map((entry) => (
@@ -716,7 +744,7 @@ function FileBrowser() {
                       : "No matching files"
                     : current.loaded
                       ? "Drop files here or upload a folder"
-                      : "Loading…"}
+                      : "This folder could not be loaded"}
             </p>
           </div>
         </section>
