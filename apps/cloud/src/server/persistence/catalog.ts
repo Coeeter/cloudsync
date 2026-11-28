@@ -451,15 +451,7 @@ export class CatalogStore {
     const active = directories.filter((row) => !row.deletedAt && !row.deleting)
     const trashed = directories.filter((row) => row.deletedAt || row.deleting)
     if (!active.length) return this.computeSummaries(trashed)
-    await this.db.batch([
-      [
-        `WITH RECURSIVE stale(id) AS (
-          SELECT id FROM directory_summaries_dirty UNION
-          SELECT e.parentId FROM entries e JOIN stale s ON e.id=s.id WHERE e.parentId IS NOT NULL
-        ) DELETE FROM directory_summaries WHERE id IN (SELECT id FROM stale)`,
-      ],
-      ["DELETE FROM directory_summaries_dirty"],
-    ])
+    await this.markStaleSummaries()
     const cached = await this.db.all<{
       id: string
       count: number | null
@@ -467,7 +459,7 @@ export class CatalogStore {
       revision: number
     }>(
       `SELECT j.value AS id,s.count,s.cover,(SELECT value FROM revision WHERE id=1) AS revision
-       FROM json_each(?) j LEFT JOIN directory_summaries s ON s.id=j.value`,
+       FROM json_each(?) j LEFT JOIN directory_summaries s ON s.id=j.value AND s.stale=0`,
       JSON.stringify(active.map((row) => row.id)),
     )
     const summaries = new Map<string, DirectorySummary>()
@@ -481,8 +473,8 @@ export class CatalogStore {
       // A write during the computation changes the revision; storing its result could then
       // outlive the dirty marker that a concurrent reader already cleared.
       await this.db.run(
-        `INSERT OR REPLACE INTO directory_summaries(id,count,cover)
-         SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+        `INSERT OR REPLACE INTO directory_summaries(id,count,cover,stale)
+         SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),0
          FROM json_each(?) WHERE (SELECT value FROM revision WHERE id=1)=?`,
         JSON.stringify(
           missing.map((row) => {
@@ -493,6 +485,31 @@ export class CatalogStore {
         cached[0]?.revision ?? -1,
       )
     return summaries
+  }
+  /** Marks the cached summaries of changed folders and their ancestors stale. */
+  async markStaleSummaries() {
+    await this.db.batch([
+      [
+        `WITH RECURSIVE stale(id) AS (
+          SELECT id FROM directory_summaries_dirty UNION
+          SELECT e.parentId FROM entries e JOIN stale s ON e.id=s.id WHERE e.parentId IS NOT NULL
+        ) UPDATE directory_summaries SET stale=1 WHERE id IN (SELECT id FROM stale)`,
+      ],
+      ["DELETE FROM directory_summaries_dirty"],
+    ])
+  }
+  /** Recomputes stale cached summaries, so the next listing after a write reads them warm. */
+  async refreshSummaries() {
+    await this.markStaleSummaries()
+    await this.db.run(
+      `DELETE FROM directory_summaries WHERE stale=1 AND id NOT IN (
+        SELECT id FROM entries WHERE kind='directory' AND deletedAt IS NULL AND deleting=0)`,
+    )
+    const stale = await this.db.all<EntryRow>(
+      `SELECT e.* FROM directory_summaries s INDEXED BY directory_summaries_stale
+       JOIN entries e ON e.id=s.id WHERE s.stale=1 LIMIT 200`,
+    )
+    if (stale.length) await this.summaries(stale)
   }
   async computeSummaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
     const summaries = new Map<string, DirectorySummary>()

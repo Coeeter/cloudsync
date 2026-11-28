@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers"
 import { Database } from "@cloudsync/db"
 import { CloudSyncRpcs } from "@cloudsync/domain"
-import { Effect, Layer, Schema } from "effect"
+import { Effect, Layer, ManagedRuntime, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc"
 import { zipCallback } from "./zip-callback"
@@ -24,6 +24,7 @@ export const ServicesLive = Layer.mergeAll(Auth.layer, Catalog.layer, Archives.l
 )
 
 export const servicesMemoMap = Layer.makeMemoMapUnsafe()
+export const servicesRuntime = ManagedRuntime.make(ServicesLive, { memoMap: servicesMemoMap })
 
 const HandlersLive = CloudSyncRpcs.toLayer(rpcHandlers)
 

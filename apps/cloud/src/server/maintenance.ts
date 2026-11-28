@@ -125,12 +125,10 @@ export const maintenance = Effect.gen(function* () {
   yield* database.execute("maintenance.metadata", (db) =>
     db.run("DELETE FROM entries WHERE deleting=1"),
   )
-  // Rebuilds root folder summaries invalidated since the last run, so opening the archive after
-  // an upload burst rarely pays for the subtree walk.
-  yield* database
-    .execute("maintenance.summaries", async (db) => {
-      const store = new CatalogStore(db)
-      await store.summaries((await store.children(null)).filter((row) => row.kind === "directory"))
-    })
-    .pipe(Effect.ignore)
+  yield* refreshSummaries
 })
+
+export const refreshSummaries = Effect.gen(function* () {
+  const database = yield* Database
+  yield* database.execute("summaries.refresh", (db) => new CatalogStore(db).refreshSummaries())
+}).pipe(Effect.ignore)

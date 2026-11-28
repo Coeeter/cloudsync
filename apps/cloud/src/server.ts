@@ -1,6 +1,7 @@
+import { waitUntil } from "cloudflare:workers"
 import handler, { createServerEntry } from "@tanstack/react-start/server-entry"
-import { maintenance } from "./server/maintenance"
-import { RoutesLive, ServicesLive, servicesMemoMap } from "./server/layers"
+import { maintenance, refreshSummaries } from "./server/maintenance"
+import { RoutesLive, ServicesLive, servicesMemoMap, servicesRuntime } from "./server/layers"
 import { Context, Effect } from "effect"
 import { HttpRouter } from "effect/unstable/http"
 
@@ -28,7 +29,12 @@ const entry = createServerEntry({
         url.pathname = path
         request = new Request(url, request)
       }
-      return rpcWebHandler.handler(request, Context.empty())
+      const response = rpcWebHandler.handler(request, Context.empty())
+      // Mutations invalidate folder summaries; rebuilding them after the response keeps the next
+      // listing warm without making the mutation wait.
+      if (path === "/rpc")
+        waitUntil(response.then(() => servicesRuntime.runPromise(refreshSummaries)))
+      return response
     }
 
     return handler.fetch(request)

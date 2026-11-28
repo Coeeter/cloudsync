@@ -1,18 +1,16 @@
 import { CloudSyncError, Session } from "@cloudsync/domain"
 import { getRequest, getResponseHeaders } from "@tanstack/react-start/server"
-import { Cause, Effect, ManagedRuntime, Result, Schema } from "effect"
+import { Cause, Effect, Result, Schema } from "effect"
 import { Cookies, Headers, HttpServerResponse } from "effect/unstable/http"
 import {
   BootstrapListing,
   type DeferredArchiveBootstrap,
   readLayout,
 } from "../shared/archive-bootstrap"
-import { ServicesLive, servicesMemoMap } from "./layers"
+import { servicesRuntime as runtime } from "./layers"
 import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
 import { withViewerCookies } from "./viewer-cookies"
-
-const runtime = ManagedRuntime.make(ServicesLive, { memoMap: servicesMemoMap })
 
 // Authentication and viewer cookies must finish before the response headers are sent; the
 // listing is left pending so the document can stream a skeleton while D1 is queried.

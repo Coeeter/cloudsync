@@ -28,10 +28,10 @@ function fixture() {
     override async run(sql: string, ...values: SqlValue[]): Promise<number> {
       return db.query(sql).run(...values).changes
     }
-    override async batch(statements: readonly Statement[]): Promise<void> {
-      db.transaction(() => {
-        for (const [sql, ...values] of statements) db.query(sql).run(...values)
-      })()
+    override async batch(statements: readonly Statement[]): Promise<unknown[][]> {
+      return db.transaction(() =>
+        statements.map(([sql, ...values]) => db.query(sql).all(...values) as unknown[]),
+      )()
     }
   }
   const store = new CatalogStore(new LocalSqlite(null as never))
@@ -150,6 +150,31 @@ it("serves cached summaries until a write anywhere below the folder invalidates 
   db.run("UPDATE entries SET deleting=1 WHERE id IN ('early','late')")
   db.run("DELETE FROM entries WHERE deleting=1")
   expect((await read()).other).toEqual({ count: 1, cover: null })
+})
+
+it("rebuilds invalidated cached summaries after a write so the next read is warm", async () => {
+  const { store, add, db, queries } = fixture()
+  add("root", null, "Root")
+  add("leaf", "root", "Leaf")
+  add("unviewed", null, "Unviewed")
+  await store.summaries([await store.visible("root")])
+  add("photo", "leaf", "a.png", "file")
+  add("other", "unviewed", "b.png", "file")
+  db.run("UPDATE entries SET thumbnailKey='thumb-'||id,mimeType='image/png' WHERE kind='file'")
+  // A mutation's response summarizes the entry it returns, which consumes the dirty markers
+  // before the background refresh runs.
+  await store.summaries([await store.visible("leaf")])
+  await store.refreshSummaries()
+  expect(
+    db.query("SELECT id,count,cover,stale FROM directory_summaries ORDER BY id").all(),
+  ).toEqual([
+    { id: "leaf", count: 1, cover: "thumb-photo", stale: 0 },
+    { id: "root", count: 1, cover: "thumb-photo", stale: 0 },
+  ])
+  const root = await store.visible("root")
+  queries.length = 0
+  expect((await store.summaries([root])).get("root")).toEqual({ count: 1, cover: "thumb-photo" })
+  expect(queries).toHaveLength(1)
 })
 
 it("does not cache a summary computed while the catalog changed", async () => {

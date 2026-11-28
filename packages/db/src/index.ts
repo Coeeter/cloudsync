@@ -33,8 +33,11 @@ export class Sqlite {
   async run(sql: string, ...values: SqlValue[]): Promise<number> {
     return (await this.prepare([sql, ...values]).run()).meta.changes
   }
-  async batch(statements: readonly Statement[]): Promise<void> {
-    if (statements.length) await this.binding.batch(statements.map((s) => this.prepare(s)))
+  /** Runs the statements in one transaction and returns each statement's rows. */
+  async batch(statements: readonly Statement[]): Promise<unknown[][]> {
+    if (!statements.length) return []
+    const results = await this.binding.batch(statements.map((s) => this.prepare(s)))
+    return results.map((result) => (result as { results?: unknown[] }).results ?? [])
   }
   async revision(): Promise<number> {
     return (
