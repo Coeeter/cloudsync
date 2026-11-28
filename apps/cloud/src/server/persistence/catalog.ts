@@ -555,9 +555,11 @@ export class CatalogStore {
       stale.map(
         (row): Statement => [
           `UPDATE directory_stats SET coverId=coalesce(
-           (SELECT id FROM entries WHERE parentId=?1 AND deletedAt IS NULL AND deleting=0
+           (SELECT id FROM entries INDEXED BY entries_parent
+            WHERE parentId=?1 AND deletedAt IS NULL AND deleting=0
             AND thumbnailKey IS NOT NULL LIMIT 1),
-           (SELECT s.coverId FROM entries e JOIN directory_stats s ON s.id=e.id
+           (SELECT s.coverId FROM entries e INDEXED BY entries_parent
+            JOIN directory_stats s ON s.id=e.id
             WHERE e.parentId=?1 AND e.deletedAt IS NULL AND e.deleting=0 AND s.coverId IS NOT NULL
             LIMIT 1)
          ) WHERE id=?1 AND coverId IS ?2`,

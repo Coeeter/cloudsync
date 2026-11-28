@@ -2,6 +2,11 @@ import { afterEach, expect, it } from "bun:test"
 import { Database } from "bun:sqlite"
 import { readdirSync, readFileSync } from "node:fs"
 import { Sqlite, type SqlValue, type Statement } from "@cloudsync/db"
+import {
+  countStatement,
+  coverStatement,
+  deepestFirst,
+} from "../../../scripts/backfill-directory-stats"
 import { adoptCovers, CatalogStore, makeEntry } from "./catalog"
 
 const databases: Database[] = []
@@ -202,8 +207,8 @@ it("keeps counts and covers exact through random catalog operations", async () =
   }
 })
 
-it("backfills counts and covers for an existing catalog", () => {
-  const { db, add } = fixture("0007")
+it("backfills counts and covers for an existing catalog, including uploads during the backfill", async () => {
+  const { db, add, store } = fixture("0007")
   add("root", null, "Root")
   add("empty", null, "Empty")
   add("mid", "root", "Mid")
@@ -211,13 +216,28 @@ it("backfills counts and covers for an existing catalog", () => {
   add("photo", "deep", "a.png", "file")
   add("gone", "root", "gone.png", "file")
   add("plain", "root", "notes.txt", "file")
-  db.run("UPDATE entries SET thumbnailKey='thumb-'||id WHERE id IN ('photo','gone')")
+  add("bin", null, "Bin")
+  add("binned", "bin", "binned.png", "file")
+  db.run("UPDATE entries SET thumbnailKey='thumb-'||id WHERE id IN ('photo','gone','binned')")
   db.run("UPDATE entries SET deletedAt='now',trashRootId='gone' WHERE id='gone'")
+  db.run("UPDATE entries SET deletedAt='now',trashRootId='bin' WHERE id IN ('bin','binned')")
   db.exec(migration("0007_directory_stats.sql"))
+  // An upload that lands after the migration but before the backfill must not be lost.
+  const late = makeEntry({ parentId: "mid", name: "late.png", kind: "file", thumbnailKey: "t" })
+  await store.db.batch([store.insert(late), adoptCovers([late.id])])
+  const folders = db
+    .query("SELECT s.id,e.parentId FROM directory_stats s JOIN entries e ON e.id=s.id")
+    .all() as { id: string; parentId: string | null }[]
+  await store.db.batch([countStatement(folders.map((folder) => folder.id))])
+  for (const level of deepestFirst(folders)) await store.db.batch([coverStatement(level)])
   checkStats(db)
-  expect(db.query("SELECT coverId FROM directory_stats WHERE id='root'").get()).toEqual({
-    coverId: "photo",
-  })
+  expect(db.query("SELECT id,childCount,coverId FROM directory_stats ORDER BY id").all()).toEqual([
+    { id: "bin", childCount: 0, coverId: "binned" },
+    { id: "deep", childCount: 1, coverId: "photo" },
+    { id: "empty", childCount: 0, coverId: null },
+    { id: "mid", childCount: 2, coverId: late.id },
+    { id: "root", childCount: 2, coverId: late.id },
+  ])
 })
 
 it("touches only the chain above an upload and skips repair when the cover stays", async () => {
