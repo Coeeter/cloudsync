@@ -6,7 +6,8 @@
 //   bun scripts/backfill-directory-stats.ts --local
 //   bun scripts/backfill-directory-stats.ts --remote
 import { spawnSync } from "node:child_process"
-import type { Statement } from "@cloudsync/db"
+
+type Statement = readonly [string, ...(string | number | null)[]]
 
 const BATCH = 100
 // A batch slower than this means a query is not using its index; stop before it hurts uploads.

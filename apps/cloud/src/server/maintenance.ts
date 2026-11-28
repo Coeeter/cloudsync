@@ -1,93 +1,91 @@
-import { Database } from "@cloudsync/db"
-import { Effect } from "effect"
 import { uploadedPreviewKeys } from "@cloudsync/core"
-import { CatalogStore, now, retry } from "./persistence/catalog"
-import { Archives, type ArchiveRow } from "./services/archives"
+import { archives, cleanup, Database, entries, uploads } from "@cloudsync/db"
+import { and, asc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm"
+import { Effect } from "effect"
+import * as Store from "./persistence/catalog"
+import { now } from "./persistence/catalog"
+import { Archives } from "./services/archives"
 import { Storage } from "./services/storage"
 
 // Runs hourly; the per-run batch limits below are sized for that cadence. Stalled ZIP jobs are
 // recovered by download.status polling; this pass only settles ones nobody is waiting on.
 export const maintenance = Effect.gen(function* () {
-  const database = yield* Database
+  const { db, batch } = yield* Database
   const storage = yield* Storage
-  const archives = yield* Archives
-  const pending = yield* database.execute("maintenance.archives", (db) =>
-    db.all<ArchiveRow>(
-      "SELECT * FROM archives WHERE (status='pending' OR (status IN ('building','uploading') AND leaseUntil<?)) AND expiresAt>? ORDER BY createdAt LIMIT 20",
-      now(),
-      now(),
-    ),
+  const archiveService = yield* Archives
+  const pending = yield* db
+    .select()
+    .from(archives)
+    .where(
+      and(
+        or(
+          eq(archives.status, "pending"),
+          and(inArray(archives.status, ["building", "uploading"]), lt(archives.leaseUntil, now())),
+        ),
+        gt(archives.expiresAt, now()),
+      ),
+    )
+    .orderBy(asc(archives.createdAt))
+    .limit(20)
+  for (const row of pending) yield* archiveService.recover(row)
+  const expiredTrash = yield* db.all<{ id: string }>(
+    sql`SELECT id FROM entries WHERE trashRootId=id AND deletedAt<${new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString()} AND deleting=0 LIMIT 20`,
   )
-  for (const row of pending) yield* archives.recover(row)
-  const expiredTrash = yield* database.execute("maintenance.trash", (db) =>
-    db.all<{ id: string }>(
-      "SELECT id FROM entries WHERE trashRootId=id AND deletedAt<? AND deleting=0 LIMIT 20",
-      new Date(Date.now() - 30 * 24 * 60 * 60_000).toISOString(),
-    ),
+  for (const row of expiredTrash) yield* Store.markDeleting(row.id).pipe(Effect.ignore)
+  const abandonable = and(
+    inArray(uploads.status, ["pending", "uploaded", "failed"]),
+    isNull(uploads.entryId),
   )
-  for (const row of expiredTrash)
-    yield* database
-      .execute("maintenance.markDeleting", (db) => new CatalogStore(db).markDeleting(row.id))
-      .pipe(Effect.ignore)
-  const expired = yield* database.execute("maintenance.uploads", (db) =>
-    db.all<{ id: string; objectKey: string; previewManifest: string | null }>(
-      "SELECT id,objectKey,previewManifest FROM uploads WHERE status IN ('pending','uploaded','failed') AND entryId IS NULL AND expiresAt<? LIMIT 100",
-      new Date(Date.now() - 60 * 60_000).toISOString(),
-    ),
-  )
-  for (const upload of expired)
-    yield* database
-      .execute("maintenance.abandon", (db) =>
-        retry(async () => {
-          const keys = [
-            upload.objectKey,
-            ...(upload.previewManifest ? Object.values(uploadedPreviewKeys(upload.id)) : []),
-          ]
-          await db.batch([
-            [
-              "INSERT INTO cleanup(id,objectKeys,createdAt) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM uploads WHERE id=? AND status IN ('pending','uploaded','failed') AND entryId IS NULL)",
-              upload.id,
-              JSON.stringify(keys),
-              now(),
-              upload.id,
-            ],
-            [
-              "DELETE FROM uploads WHERE id=? AND status IN ('pending','uploaded','failed') AND entryId IS NULL",
-              upload.id,
-            ],
-          ])
-        }),
-      )
-      .pipe(Effect.ignore)
+  const expired = yield* db
+    .select({
+      id: uploads.id,
+      objectKey: uploads.objectKey,
+      previewManifest: uploads.previewManifest,
+    })
+    .from(uploads)
+    .where(
+      and(abandonable, lt(uploads.expiresAt, new Date(Date.now() - 60 * 60_000).toISOString())),
+    )
+    .limit(100)
+  for (const upload of expired) {
+    const keys = [
+      upload.objectKey,
+      ...(upload.previewManifest ? Object.values(uploadedPreviewKeys(upload.id)) : []),
+    ]
+    // The guard makes a finalize that lands meanwhile win: its upload row no longer matches.
+    yield* batch([
+      sql`INSERT INTO cleanup(id,objectKeys,createdAt) SELECT ${upload.id},${JSON.stringify(keys)},${now()}
+        WHERE EXISTS(SELECT 1 FROM uploads WHERE id=${upload.id} AND status IN ('pending','uploaded','failed') AND entryId IS NULL)`,
+      db.delete(uploads).where(and(eq(uploads.id, upload.id), abandonable)),
+    ]).pipe(Effect.ignore)
+  }
   // Finalize is idempotent only while its upload row exists, so finished rows are kept for a week.
-  yield* database.execute("maintenance.finishedUploads", (db) =>
-    db.run(
-      "DELETE FROM uploads WHERE id IN (SELECT id FROM uploads INDEXED BY uploads_finalized WHERE status='finalized' AND updatedAt<? LIMIT 1000)",
-      new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString(),
-    ),
+  yield* db.run(
+    sql`DELETE FROM uploads WHERE id IN (SELECT id FROM uploads INDEXED BY uploads_finalized
+      WHERE status='finalized' AND updatedAt<${new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString()} LIMIT 1000)`,
   )
-  const expiredArchives = yield* database.execute("maintenance.expiredArchives", (db) =>
-    db.all<ArchiveRow>("SELECT * FROM archives WHERE expiresAt<? LIMIT 100", now()),
-  )
+  const expiredArchives = yield* db
+    .select()
+    .from(archives)
+    .where(lt(archives.expiresAt, now()))
+    .limit(100)
   for (const row of expiredArchives)
-    yield* database.execute("maintenance.expireArchive", (db) =>
-      db.batch([
-        [
-          "INSERT OR IGNORE INTO cleanup(id,objectKeys,createdAt) VALUES(?,?,?)",
-          `archive-${row.id}`,
-          JSON.stringify([
+    yield* batch([
+      db
+        .insert(cleanup)
+        .values({
+          id: `archive-${row.id}`,
+          objectKeys: JSON.stringify([
             row.objectKey,
             row.manifest,
             ...(row.leaseToken ? [`system/zip-outcomes/${row.id}/${row.leaseToken}.json`] : []),
           ]),
-          now(),
-        ],
-        ["DELETE FROM archives WHERE id=?", row.id],
-      ]),
-    )
-  const jobs = yield* database.execute("maintenance.cleanup", (db) =>
-    db.all<{ id: string; objectKeys: string }>("SELECT * FROM cleanup ORDER BY createdAt LIMIT 10"),
-  )
+          createdAt: now(),
+        })
+        .onConflictDoNothing(),
+      db.delete(archives).where(eq(archives.id, row.id)),
+    ])
+  const jobs = yield* db.select().from(cleanup).orderBy(asc(cleanup.createdAt)).limit(10)
   for (const job of jobs) {
     const success = yield* Effect.forEach(
       JSON.parse(job.objectKeys) as string[],
@@ -97,12 +95,7 @@ export const maintenance = Effect.gen(function* () {
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     )
-    if (success)
-      yield* database.execute("maintenance.cleaned", (db) =>
-        db.run("DELETE FROM cleanup WHERE id=?", job.id),
-      )
+    if (success) yield* db.delete(cleanup).where(eq(cleanup.id, job.id))
   }
-  yield* database.execute("maintenance.metadata", (db) =>
-    db.run("DELETE FROM entries WHERE deleting=1"),
-  )
+  yield* db.delete(entries).where(eq(entries.deleting, 1))
 })

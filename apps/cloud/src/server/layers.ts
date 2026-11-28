@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers"
-import { Database } from "@cloudsync/db"
+import { Database, entries } from "@cloudsync/db"
 import { CloudSyncRpcs } from "@cloudsync/domain"
 import { Effect, Layer, ManagedRuntime, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -98,8 +98,8 @@ const HealthRoute = HttpRouter.add(
   "GET",
   "/health",
   Effect.gen(function* () {
-    const database = yield* Database
-    yield* database.execute("health", (db) => db.revision())
+    const { db } = yield* Database
+    yield* db.select({ id: entries.id }).from(entries).limit(1)
     return HttpServerResponse.jsonUnsafe({ ok: true })
   }).pipe(
     Effect.orElseSucceed(() => HttpServerResponse.jsonUnsafe({ ok: false }, { status: 503 })),

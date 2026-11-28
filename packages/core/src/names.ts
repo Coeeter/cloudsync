@@ -7,6 +7,12 @@ export function splitExtension(name: string): { stem: string; extension: string 
   return { stem: name.slice(0, lastDot), extension: name.slice(lastDot) }
 }
 
+/** The part of a name that nextAvailableName keeps when it numbers a duplicate. */
+export function numberingBase(name: string): string {
+  const { stem } = splitExtension(name)
+  return suffixPattern.exec(stem)?.[1] ?? stem
+}
+
 export function nextAvailableName(name: string, existingNames: Iterable<string>): string {
   const existing = new Set(
     Array.from(existingNames, (value) => value.normalize("NFC").toLocaleLowerCase("en")),
@@ -15,7 +21,7 @@ export function nextAvailableName(name: string, existingNames: Iterable<string>)
 
   const { stem, extension } = splitExtension(name)
   const match = suffixPattern.exec(stem)
-  const base = match?.[1] ?? stem
+  const base = numberingBase(name)
   let counter = Math.max(2, Number(match?.[2] ?? 1) + 1)
   let candidate = `${base} (${counter})${extension}`
   while (existing.has(candidate.normalize("NFC").toLocaleLowerCase("en"))) {

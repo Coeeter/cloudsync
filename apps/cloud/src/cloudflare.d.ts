@@ -1,3 +1,3 @@
 declare module "cloudflare:workers" {
-  export const env: { DB: import("@cloudsync/db").D1Database }
+  export const env: { DB: import("@cloudflare/workers-types").D1Database }
 }

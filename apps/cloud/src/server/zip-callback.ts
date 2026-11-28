@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { Database, type DatabaseError } from "@cloudsync/db"
+import { archives, Database, type DatabaseFailure } from "@cloudsync/db"
+import { and, eq, gt, inArray, lt, or, sql } from "drizzle-orm"
 import { Effect, Redacted } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { authenticated } from "../shared/zip-protocol"
 import { CloudConfig } from "./config"
 import { now } from "./persistence/catalog"
-import type { ArchiveRow } from "./services/archives"
 import { Storage, type StorageError } from "./services/storage"
 
 export interface ZipCallback {
@@ -27,36 +27,51 @@ export const applyZipCallback = (
   payload: ZipCallback,
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
-  DatabaseError | StorageError,
+  DatabaseFailure | StorageError,
   Database | Storage
 > =>
   Effect.gen(function* () {
-    const database = yield* Database
+    const { db } = yield* Database
     const storage = yield* Storage
     if (!/^[0-9a-f-]{36}$/.test(payload.jobId) || typeof payload.fingerprint !== "string")
       return reply(400, { error: "Invalid request" })
-    const row = yield* database.execute("zip.callback", (db) =>
-      db.first<ArchiveRow>(
-        "SELECT * FROM archives WHERE id=? AND fingerprint=? AND expiresAt>?",
-        payload.jobId,
-        payload.fingerprint,
-        now(),
-      ),
-    )
+    const [row] = yield* db
+      .select()
+      .from(archives)
+      .where(
+        and(
+          eq(archives.id, payload.jobId),
+          eq(archives.fingerprint, payload.fingerprint),
+          gt(archives.expiresAt, now()),
+        ),
+      )
     if (!row) return reply(404, { error: "Unknown archive" })
     if (payload.action === "claim") {
       const token = randomUUID()
       const until = new Date(Date.now() + 16 * 60_000).toISOString()
-      const claimed = yield* database.execute("zip.claim", (db) =>
-        db.run(
-          "UPDATE archives SET status='building',leaseToken=?,leaseUntil=?,attempts=attempts+1 WHERE id=? AND attempts<3 AND (status='pending' OR (status IN ('building','uploading') AND leaseUntil<?))",
-          token,
-          until,
-          row.id,
-          now(),
-        ),
-      )
-      return claimed
+      const claimed = yield* db
+        .update(archives)
+        .set({
+          status: "building",
+          leaseToken: token,
+          leaseUntil: until,
+          attempts: sql`${archives.attempts}+1`,
+        })
+        .where(
+          and(
+            eq(archives.id, row.id),
+            lt(archives.attempts, 3),
+            or(
+              eq(archives.status, "pending"),
+              and(
+                inArray(archives.status, ["building", "uploading"]),
+                lt(archives.leaseUntil, now()),
+              ),
+            ),
+          ),
+        )
+        .returning({ id: archives.id })
+      return claimed.length
         ? reply(200, { leaseToken: token })
         : reply(409, { error: "Already claimed or finished" })
     }
@@ -66,35 +81,49 @@ export const applyZipCallback = (
       const processed = payload.processed
       if (!Number.isInteger(processed) || Number(processed) < 0 || Number(processed) > row.total)
         return reply(400, { error: "Invalid progress" })
-      yield* database.execute("zip.progress", (db) =>
-        db.run(
-          "UPDATE archives SET processed=max(processed,?) WHERE id=? AND leaseToken=? AND status='building'",
-          Number(processed),
-          row.id,
-          leaseToken,
-        ),
-      )
+      yield* db
+        .update(archives)
+        .set({ processed: sql`max(${archives.processed},${Number(processed)})` })
+        .where(
+          and(
+            eq(archives.id, row.id),
+            eq(archives.leaseToken, leaseToken),
+            eq(archives.status, "building"),
+          ),
+        )
     } else if (payload.action === "completed") {
       const expected = `downloads/${row.id}/${leaseToken}.zip`
       if (payload.objectKey !== expected) return reply(400, { error: "Invalid output" })
       yield* storage.head(expected)
-      yield* database.execute("zip.complete", (db) =>
-        db.run(
-          "UPDATE archives SET status='completed',objectKey=?,processed=total,error=NULL WHERE id=? AND leaseToken=? AND status IN ('building','uploading')",
-          expected,
-          row.id,
-          leaseToken,
-        ),
-      )
+      yield* db
+        .update(archives)
+        .set({
+          status: "completed",
+          objectKey: expected,
+          processed: sql`${archives.total}`,
+          error: null,
+        })
+        .where(
+          and(
+            eq(archives.id, row.id),
+            eq(archives.leaseToken, leaseToken),
+            inArray(archives.status, ["building", "uploading"]),
+          ),
+        )
     } else if (payload.action === "failed") {
-      yield* database.execute("zip.failed", (db) =>
-        db.run(
-          "UPDATE archives SET status='failed',error=? WHERE id=? AND leaseToken=? AND status IN ('building','uploading')",
-          String(payload.error ?? "ZIP creation failed").slice(0, 1000),
-          row.id,
-          leaseToken,
-        ),
-      )
+      yield* db
+        .update(archives)
+        .set({
+          status: "failed",
+          error: String(payload.error ?? "ZIP creation failed").slice(0, 1000),
+        })
+        .where(
+          and(
+            eq(archives.id, row.id),
+            eq(archives.leaseToken, leaseToken),
+            inArray(archives.status, ["building", "uploading"]),
+          ),
+        )
     } else return reply(400, { error: "Invalid action" })
     return reply(200, { ok: true })
   })
