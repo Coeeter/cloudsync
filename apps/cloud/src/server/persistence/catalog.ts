@@ -447,6 +447,54 @@ export class CatalogStore {
     return (await this.summaries([directory])).get(directory.id) ?? { count: 0, cover: null }
   }
   async summaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
+    // Trash views count trashed children, so only active folders share the cache.
+    const active = directories.filter((row) => !row.deletedAt && !row.deleting)
+    const trashed = directories.filter((row) => row.deletedAt || row.deleting)
+    if (!active.length) return this.computeSummaries(trashed)
+    await this.db.batch([
+      [
+        `WITH RECURSIVE stale(id) AS (
+          SELECT id FROM directory_summaries_dirty UNION
+          SELECT e.parentId FROM entries e JOIN stale s ON e.id=s.id WHERE e.parentId IS NOT NULL
+        ) DELETE FROM directory_summaries WHERE id IN (SELECT id FROM stale)`,
+      ],
+      ["DELETE FROM directory_summaries_dirty"],
+    ])
+    const cached = await this.db.all<{
+      id: string
+      count: number | null
+      cover: string | null
+      revision: number
+    }>(
+      `SELECT j.value AS id,s.count,s.cover,(SELECT value FROM revision WHERE id=1) AS revision
+       FROM json_each(?) j LEFT JOIN directory_summaries s ON s.id=j.value`,
+      JSON.stringify(active.map((row) => row.id)),
+    )
+    const summaries = new Map<string, DirectorySummary>()
+    for (const row of cached)
+      if (row.count !== null) summaries.set(row.id, { count: row.count, cover: row.cover })
+    const missing = active.filter((row) => !summaries.has(row.id))
+    if (!missing.length && !trashed.length) return summaries
+    const computed = await this.computeSummaries([...missing, ...trashed])
+    for (const [id, summary] of computed) summaries.set(id, summary)
+    if (missing.length)
+      // A write during the computation changes the revision; storing its result could then
+      // outlive the dirty marker that a concurrent reader already cleared.
+      await this.db.run(
+        `INSERT OR REPLACE INTO directory_summaries(id,count,cover)
+         SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]')
+         FROM json_each(?) WHERE (SELECT value FROM revision WHERE id=1)=?`,
+        JSON.stringify(
+          missing.map((row) => {
+            const summary = computed.get(row.id) ?? { count: 0, cover: null }
+            return [row.id, summary.count, summary.cover]
+          }),
+        ),
+        cached[0]?.revision ?? -1,
+      )
+    return summaries
+  }
+  async computeSummaries(directories: readonly EntryRow[]): Promise<Map<string, DirectorySummary>> {
     const summaries = new Map<string, DirectorySummary>()
     if (!directories.length) return summaries
     let frontier = directories.map((row) => ({
