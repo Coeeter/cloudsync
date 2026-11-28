@@ -4,8 +4,9 @@ import { uploadedPreviewKeys } from "@cloudsync/core"
 import { CatalogStore, now, retry } from "./persistence/catalog"
 import { Archives, type ArchiveRow } from "./services/archives"
 import { Storage } from "./services/storage"
-import { applyZipCallback, type ZipCallback } from "./zip-callback"
 
+// Runs hourly; the per-run batch limits below are sized for that cadence. Stalled ZIP jobs are
+// recovered by download.status polling; this pass only settles ones nobody is waiting on.
 export const maintenance = Effect.gen(function* () {
   const database = yield* Database
   const storage = yield* Storage
@@ -17,28 +18,7 @@ export const maintenance = Effect.gen(function* () {
       now(),
     ),
   )
-  for (const row of pending) {
-    if (row.leaseToken) {
-      const outcome = yield* storage
-        .readJson(`system/zip-outcomes/${row.id}/${row.leaseToken}.json`)
-        .pipe(Effect.orElseSucceed(() => null))
-      if (outcome) {
-        const response = yield* applyZipCallback(outcome as ZipCallback).pipe(
-          Effect.orElseSucceed(() => null),
-        )
-        if (response?.status === 200) continue
-      }
-      // A hard-killed archive cannot safely be retried without knowing its multipart outcome.
-      yield* database.execute("maintenance.expiredLease", (db) =>
-        db.run(
-          "UPDATE archives SET status='failed',error='ZIP exceeded Lambda limits or the worker stopped; prepare it again' WHERE id=? AND leaseToken=? AND leaseUntil<? AND status IN ('building','uploading')",
-          row.id,
-          row.leaseToken,
-          now(),
-        ),
-      )
-    } else yield* archives.submit(row).pipe(Effect.ignore)
-  }
+  for (const row of pending) yield* archives.recover(row)
   const expiredTrash = yield* database.execute("maintenance.trash", (db) =>
     db.all<{ id: string }>(
       "SELECT id FROM entries WHERE trashRootId=id AND deletedAt<? AND deleting=0 LIMIT 20",

@@ -5,6 +5,7 @@ import { Context, Effect, Layer, Redacted, Schema } from "effect"
 import { signedHeaders, type ZipManifest } from "../../shared/zip-protocol"
 import { CloudConfig } from "../config"
 import { CatalogStore, now, retry } from "../persistence/catalog"
+import { applyZipCallback, type ZipCallback } from "../zip-callback"
 import { Storage, type StorageError } from "./storage"
 export const ARCHIVE_TTL_MS = 7 * 24 * 60 * 60_000
 export interface ArchiveRow {
@@ -30,7 +31,8 @@ type Failure = DatabaseError | StorageError | CloudSyncError
 export interface ArchivesShape {
   readonly create: (ids: readonly string[]) => Effect.Effect<ArchiveDownload, Failure>
   readonly status: (id: string) => Effect.Effect<ArchiveDownload, Failure>
-  readonly submit: (row: ArchiveRow) => Effect.Effect<void, Failure>
+  /** Resubmits a pending archive, or settles one whose ZIP builder lease ran out. */
+  readonly recover: (row: ArchiveRow) => Effect.Effect<void>
 }
 export class Archives extends Context.Service<Archives, ArchivesShape>()(
   "@cloudsync/cloud/Archives",
@@ -91,7 +93,7 @@ export class Archives extends Context.Service<Archives, ArchivesShape>()(
             url: ticket?.url ?? null,
           })
         })
-      const submit: ArchivesShape["submit"] = (row) =>
+      const submit = (row: ArchiveRow): Effect.Effect<void, Failure> =>
         Effect.gen(function* () {
           if (!config.zipServiceUrl)
             return yield* new CloudSyncError({
@@ -131,6 +133,30 @@ export class Archives extends Context.Service<Archives, ArchivesShape>()(
             ),
           )
         })
+      const recover: ArchivesShape["recover"] = (row) =>
+        Effect.gen(function* () {
+          if (!row.leaseToken) return yield* submit(row)
+          const outcome = yield* storage
+            .readJson(`system/zip-outcomes/${row.id}/${row.leaseToken}.json`)
+            .pipe(Effect.orElseSucceed(() => null))
+          if (outcome) {
+            const response = yield* applyZipCallback(outcome as ZipCallback).pipe(
+              Effect.provideService(Database, database),
+              Effect.provideService(Storage, storage),
+              Effect.orElseSucceed(() => null),
+            )
+            if (response?.status === 200) return
+          }
+          // A hard-killed archive cannot safely be retried without knowing its multipart outcome.
+          yield* run("archive.expiredLease", (db) =>
+            db.run(
+              "UPDATE archives SET status='failed',error='ZIP exceeded Lambda limits or the worker stopped; prepare it again' WHERE id=? AND leaseToken=? AND leaseUntil<? AND status IN ('building','uploading')",
+              row.id,
+              row.leaseToken,
+              now(),
+            ),
+          )
+        }).pipe(Effect.ignore)
       const create: ArchivesShape["create"] = (ids) =>
         Effect.gen(function* () {
           const manifest = yield* run("archive.manifest", (db) =>
@@ -218,22 +244,31 @@ export class Archives extends Context.Service<Archives, ArchivesShape>()(
         })
       const status: ArchivesShape["status"] = (id) =>
         Effect.gen(function* () {
-          const row = yield* run("archive.status", (db) =>
+          const read = run("archive.status", (db) =>
             db.first<ArchiveRow>("SELECT * FROM archives WHERE id=? AND expiresAt>?", id, now()),
           )
+          let row: ArchiveRow | null = yield* read
+          // The browser polls while it waits, so stalled jobs are recovered here rather than by
+          // a frequent cron.
+          if (
+            row &&
+            ((row.status === "pending" &&
+              (!row.submittedAt || Date.now() - Date.parse(row.submittedAt) > 2 * 60_000)) ||
+              ((row.status === "building" || row.status === "uploading") &&
+                !!row.leaseUntil &&
+                row.leaseUntil < now()))
+          ) {
+            yield* recover(row)
+            row = yield* read
+          }
           if (!row)
             return yield* new CloudSyncError({
               code: "NOT_FOUND",
               message: "Download expired; prepare it again",
             })
-          if (
-            row.status === "pending" &&
-            (!row.submittedAt || Date.now() - Date.parse(row.submittedAt) > 2 * 60_000)
-          )
-            yield* submit(row).pipe(Effect.ignore)
           return yield* response(row)
         })
-      return Archives.of({ create, status, submit })
+      return Archives.of({ create, status, recover })
     }),
   )
 }

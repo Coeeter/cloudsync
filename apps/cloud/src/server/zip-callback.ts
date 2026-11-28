@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto"
-import { Database } from "@cloudsync/db"
+import { Database, type DatabaseError } from "@cloudsync/db"
 import { Effect, Redacted } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { authenticated } from "../shared/zip-protocol"
 import { CloudConfig } from "./config"
 import { now } from "./persistence/catalog"
 import type { ArchiveRow } from "./services/archives"
-import { Storage } from "./services/storage"
+import { Storage, type StorageError } from "./services/storage"
 
 export interface ZipCallback {
   readonly jobId: string
@@ -21,7 +21,15 @@ export interface ZipCallback {
 const reply = (status: number, body: Record<string, unknown>) =>
   HttpServerResponse.jsonUnsafe(body, { status })
 
-export const applyZipCallback = (payload: ZipCallback) =>
+// Annotated because Archives recovers stalled jobs through this, and the two modules' inferred
+// types would otherwise depend on each other.
+export const applyZipCallback = (
+  payload: ZipCallback,
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  DatabaseError | StorageError,
+  Database | Storage
+> =>
   Effect.gen(function* () {
     const database = yield* Database
     const storage = yield* Storage

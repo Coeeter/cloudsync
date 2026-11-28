@@ -18,7 +18,7 @@ Stopped by Nas on 2026-10-12. Nothing here authorizes a deployment, import, sche
 4. Run `sql.ts <local.sqlite> <import.sql>` to produce a data-only file for the already-migrated prod D1. Apply it with `wrangler d1 execute cloudsync-prod --remote --env prod --file <import.sql>`. Its first statement aborts if `entries` is non-empty. It drops the live-parent insert trigger while loading (trashed children of trashed folders would fail it), then recreates it and runs `PRAGMA foreign_key_check`. Then export the D1 database and reconcile it independently before switching.
 5. Publish only generated ZIP manifests with `manifests.ts`; this does not copy originals. Check originals and previews with bounded real HEADs. Missing objects or unexplained differences stop the cutover.
 6. Switch the domain: add `"routes": [{"pattern": "sync.example.com", "custom_domain": true}]` to `env.prod` and deploy. The existing DNS record for the VPS must be removed first, and the API token needs zone Workers Routes edit. Keep the old Dokploy services stopped so cached DNS cannot cause split-brain writes. The ZIP callback URL already targets this hostname.
-7. After owner review, set the prod cron to `*/5 * * * *` and resume ingestion. Verify one real desktop upload/finalization/local-source removal and one browser upload/preview before continuing the full inbox.
+7. After owner review, set the prod cron to `0 * * * *` and resume ingestion. Verify one real desktop upload/finalization/local-source removal and one browser upload/preview before continuing the full inbox.
 
 ## Recovery
 

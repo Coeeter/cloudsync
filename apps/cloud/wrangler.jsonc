@@ -6,7 +6,7 @@
   "compatibility_flags": ["nodejs_compat", "nodejs_compat_populate_process_env"],
   "d1_databases": [{"binding":"DB","database_name":"cloudsync","database_id":"local-cloudsync","migrations_dir":"../../packages/db/migrations"}],
   "vars": {"NODE_ENV":"development"},
-  "triggers": {"crons": ["*/5 * * * *"]},
+  "triggers": {"crons": ["0 * * * *"]},
   "observability": {"enabled": true},
   "env": {
     "prod": {
@@ -18,7 +18,7 @@
       // Cloudflare locations, where each of finalize's sequential D1/S3 calls cost ~150-600 ms.
       // Running next to S3 pays that distance once per request instead.
       "placement": {"region": "aws:ap-southeast-1"},
-      "triggers": {"crons": ["*/5 * * * *"]},
+      "triggers": {"crons": ["0 * * * *"]},
       "vars": {"NODE_ENV":"production"},
       "d1_databases": [{"binding":"DB","database_name":"cloudsync-prod","database_id":"c6936271-9153-4d71-b636-c37f3a135ee6","migrations_dir":"../../packages/db/migrations"}]
     }
