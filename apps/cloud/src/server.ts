@@ -1,13 +1,15 @@
 import handler, { createServerEntry } from "@tanstack/react-start/server-entry"
 import { maintenance } from "./server/maintenance"
-import { ServicesLive } from "./server/layers"
+import { RoutesLive, ServicesLive, servicesMemoMap } from "./server/layers"
 import { Context, Effect } from "effect"
 import { HttpRouter } from "effect/unstable/http"
-import { RoutesLive } from "./server/layers"
 
 // The RPC client appends a slash. Handle it directly: redirecting a large streaming POST
 // causes Wrangler's proxy to lose the request body.
-const rpcWebHandler = HttpRouter.toWebHandler(RoutesLive, { disableLogger: true })
+const rpcWebHandler = HttpRouter.toWebHandler(RoutesLive, {
+  disableLogger: true,
+  memoMap: servicesMemoMap,
+})
 
 const entry = createServerEntry({
   fetch(request) {

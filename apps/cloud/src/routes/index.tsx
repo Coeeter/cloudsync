@@ -28,8 +28,9 @@ import {
 import { Input } from "@cloudsync/ui/components/input"
 import { Progress } from "@cloudsync/ui/components/progress"
 import { createFileRoute, Link } from "@tanstack/react-router"
-import { Exit } from "effect"
-import { AsyncResult } from "effect/unstable/reactivity"
+import { createServerOnlyFn } from "@tanstack/react-start"
+import { Exit, Schema } from "effect"
+import { AsyncResult, AtomRegistry } from "effect/unstable/reactivity"
 import {
   BookOpen,
   ChevronLeft,
@@ -97,6 +98,7 @@ import {
   retryPreviewAtom,
   searchAtom,
   searchQueryAtom,
+  seedArchive,
   sessionAtom,
   signOut,
   trashAtom,
@@ -105,8 +107,14 @@ import {
   uploadProgressAtom,
   visit,
 } from "../client/state"
-import { useAtomValue } from "../client/use-atom"
+import { ArchiveRegistryContext, useAtomValue } from "../client/use-atom"
 import { toggleSelection } from "../client/selection"
+import { ArchiveBootstrap } from "../shared/archive-bootstrap"
+
+const loadInitialArchive = createServerOnlyFn(async (folderId: string | null) => {
+  const { loadArchiveBootstrap } = await import("../server/archive-bootstrap.server")
+  return loadArchiveBootstrap(folderId)
+})
 
 export const Route = createFileRoute("/")({
   validateSearch: (
@@ -116,19 +124,33 @@ export const Route = createFileRoute("/")({
     q: typeof search.q === "string" && search.q.trim() ? search.q : undefined,
     recycle: search.recycle === true || search.recycle === "true" ? true : undefined,
   }),
-  // The catalog is only reachable with the browser's session cookie.
-  ssr: false,
+  ssr: ({ search }) => search.status === "success" && !search.value.q && !search.value.recycle,
   loaderDeps: ({ search }) => search,
-  loader: ({ deps, preload }) => {
+  loader: async ({ deps, preload }) => {
+    if (import.meta.env.SSR) return loadInitialArchive(deps.folder ?? null)
     // Hovering or focusing a folder link preloads it without leaving the search results.
     if (!preload) registry.set(searchQueryAtom, deps.q ?? "")
-    return visit(deps.folder ?? null, deps.recycle === true)
+    await visit(deps.folder ?? null, deps.recycle === true)
   },
   pendingComponent: CheckingScreen,
   component: CloudSyncApp,
 })
 
 function CloudSyncApp() {
+  const bootstrap = Route.useLoaderData()
+  const [archiveRegistry] = useState(() => {
+    const target = import.meta.env.SSR ? AtomRegistry.make() : registry
+    if (bootstrap) seedArchive(target, Schema.decodeSync(ArchiveBootstrap)(bootstrap))
+    return target
+  })
+  return (
+    <ArchiveRegistryContext.Provider value={archiveRegistry}>
+      <Archive />
+    </ArchiveRegistryContext.Provider>
+  )
+}
+
+function Archive() {
   const session = useAtomValue(sessionAtom)
   if (AsyncResult.isSuccess(session)) return <FileBrowser />
   if (AsyncResult.isInitial(session)) return <CheckingScreen />

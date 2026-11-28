@@ -5,9 +5,11 @@ import {
   type Breadcrumb,
   type DirectoryListing,
   type Entry,
+  type Session,
 } from "@cloudsync/domain"
-import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Stream } from "effect"
+import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema, Stream } from "effect"
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity"
+import type { ArchiveBootstrap, BootstrapListing } from "../shared/archive-bootstrap"
 import { CloudSync, refreshViewerCookies } from "./rpc"
 import {
   retryBrowserPreview,
@@ -24,6 +26,13 @@ const maxPageSize = 600
 
 // UI state is written by route loaders before components subscribe, and unsubscribed atoms reset.
 const state = <A>(initial: A) => Atom.keepAlive(Atom.make<A>(initial))
+
+const archiveBootstrapAtom = state<ArchiveBootstrap | { readonly session: Session } | undefined>(
+  undefined,
+)
+
+export const seedArchive = (target: AtomRegistry.AtomRegistry, bootstrap: ArchiveBootstrap) =>
+  target.set(archiveBootstrapAtom, bootstrap)
 
 export interface UploadProgress {
   readonly done: number
@@ -50,15 +59,21 @@ export const pendingDeleteAtom = state<{
 } | null>(null)
 
 export const sessionAtom = CloudSync.runtime
-  .atom(
-    Effect.gen(function* () {
-      const client = yield* CloudSync
-      const session = yield* client("auth.session", undefined)
-      // Re-issues the short-lived CloudFront viewer cookies for a long-lived session.
-      yield* refreshViewerCookies.pipe(Effect.ignore)
-      return session
-    }),
-  )
+  .atom((get) => {
+    const bootstrap = get.once(archiveBootstrapAtom)
+    if (bootstrap)
+      return bootstrap.session
+        ? Effect.succeed(bootstrap.session)
+        : Effect.fail(new CloudSyncError({ code: "UNAUTHORIZED", message: "Sign-in expired" }))
+    return Effect.all(
+      [
+        CloudSync.use((client) => client("auth.session", undefined)),
+        // The viewer endpoint authenticates independently and can refresh media cookies in parallel.
+        refreshViewerCookies.pipe(Effect.ignore),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.map(([session]) => session))
+  })
   .pipe(Atom.keepAlive)
 
 // Signing out ends the Access session; the full navigation also drops every cached listing.
@@ -79,9 +94,15 @@ const listingPages = (
   parentId: string | null,
   firstPageSize: number | undefined,
   pageSize?: number,
+  initialListing?: BootstrapListing,
 ) =>
   Stream.paginate({ cursor: undefined as string | undefined, limit: firstPageSize }, (page) =>
-    CloudSync.use((client) => client("catalog.list", { parentId, ...page })).pipe(
+    (!page.cursor && initialListing
+      ? Schema.is(CloudSyncError)(initialListing)
+        ? Effect.fail(initialListing)
+        : Effect.succeed(initialListing)
+      : CloudSync.use((client) => client("catalog.list", { parentId, ...page }))
+    ).pipe(
       Effect.map(
         (listing) =>
           [
@@ -99,7 +120,15 @@ export const folderAtom = Atom.family((parentId: string | null) =>
   // A refresh restarts the stream, so its first page covers everything already shown and the
   // scroll position stays valid.
   CloudSync.runtime
-    .pull((get) => listingPages(parentId, loadedCount(get.self())))
+    .pull((get) => {
+      const bootstrap = get.once(archiveBootstrapAtom)
+      if (bootstrap && "folderId" in bootstrap && bootstrap.folderId === parentId) {
+        // The stream owns the listing from here. A refresh must start with a fresh RPC.
+        get.registry.set(archiveBootstrapAtom, { session: bootstrap.session })
+        return listingPages(parentId, undefined, undefined, bootstrap.listing)
+      }
+      return listingPages(parentId, loadedCount(get.self()))
+    })
     .pipe(Atom.withReactivity(catalogKeys), Atom.setIdleTTL("10 minutes")),
 )
 
@@ -202,10 +231,16 @@ export const folderViewAtom = Atom.family((parentId: string | null) => {
   const pages = folderAtom(parentId)
   let previewPolls = 0
   return Atom.readable((get) => {
-    get.subscribe(Atom.windowFocusSignal, () => get.refresh(pages))
+    if (typeof window !== "undefined")
+      get.subscribe(Atom.windowFocusSignal, () => get.refresh(pages))
     const result = get(pages)
     // The worker fills in thumbnails after finalization; refresh with backoff until they land.
-    if (AsyncResult.isSuccess(result) && !result.waiting && !document.hidden) {
+    if (
+      typeof document !== "undefined" &&
+      AsyncResult.isSuccess(result) &&
+      !result.waiting &&
+      !document.hidden
+    ) {
       if (result.value.items.some((page) => page.entries.some(needsPreview))) {
         previewPolls += 1
         const delay =

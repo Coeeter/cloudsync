@@ -10,7 +10,8 @@ import { rpcHandlers } from "./rpc-handlers"
 import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
 import { Archives } from "./services/archives"
-import { Storage, VIEWER_COOKIE_TTL_SECONDS } from "./services/storage"
+import { Storage } from "./services/storage"
+import { withViewerCookies } from "./viewer-cookies"
 
 const DatabaseLive = Database.layer(env.DB)
 
@@ -21,6 +22,8 @@ export const InfrastructureLive = Layer.mergeAll(DatabaseLive, Storage.layer).pi
 export const ServicesLive = Layer.mergeAll(Auth.layer, Catalog.layer, Archives.layer).pipe(
   Layer.provideMerge(InfrastructureLive),
 )
+
+export const servicesMemoMap = Layer.makeMemoMapUnsafe()
 
 const HandlersLive = CloudSyncRpcs.toLayer(rpcHandlers)
 
@@ -34,26 +37,10 @@ const ViewerRoute = HttpRouter.add(
   "POST",
   "/auth/viewer",
   Effect.gen(function* () {
-    const config = yield* CloudConfig
     const auth = yield* Auth
-    const storage = yield* Storage
     const request = yield* HttpServerRequest.HttpServerRequest
     yield* auth.authenticate(request.headers)
-    let response = yield* HttpServerResponse.json({ ok: true })
-    const viewerCookies = yield* storage.signedViewerCookies
-    if (viewerCookies) {
-      for (const [name, value] of Object.entries(viewerCookies)) {
-        response = yield* HttpServerResponse.setCookie(response, name, value, {
-          httpOnly: true,
-          secure: true,
-          sameSite: "lax",
-          path: "/",
-          maxAge: `${VIEWER_COOKIE_TTL_SECONDS} seconds`,
-          domain: config.cloudFrontCookieDomain ?? undefined,
-        })
-      }
-    }
-    return response
+    return yield* withViewerCookies(yield* HttpServerResponse.json({ ok: true }))
   }).pipe(
     Effect.catch(() => HttpServerResponse.json({ ok: false }, { status: 401 })),
     Effect.orDie,
