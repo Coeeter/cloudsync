@@ -43,6 +43,8 @@ import {
   FolderInput,
   FolderPlus,
   ImageIcon,
+  LayoutGrid,
+  List,
   LogOut,
   MoreHorizontal,
   Move,
@@ -57,6 +59,7 @@ import {
 import {
   type ChangeEvent,
   type DragEvent,
+  type HTMLAttributes,
   type PointerEvent,
   type MouseEvent,
   useEffect,
@@ -95,6 +98,7 @@ import {
   mutate,
   newFolderNameAtom,
   newFolderOpenAtom,
+  layoutAtom,
   pendingDeleteAtom,
   recycleViewAtom,
   registry,
@@ -107,6 +111,7 @@ import {
   searchQueryAtom,
   seedArchive,
   sessionAtom,
+  setLayout,
   signOut,
   trashAtom,
   type UploadSource,
@@ -116,7 +121,14 @@ import {
 } from "../client/state"
 import { ArchiveRegistryContext, useAtomValue } from "../client/use-atom"
 import { toggleSelection } from "../client/selection"
-import { ArchiveBootstrap } from "../shared/archive-bootstrap"
+import { ArchiveBootstrap, type Layout } from "../shared/archive-bootstrap"
+
+const entryDragType = "application/x-cloudsync-entries"
+
+type DropTargetProps = Pick<
+  HTMLAttributes<HTMLElement>,
+  "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop"
+> & { readonly "data-drop-active": boolean }
 
 const loadInitialArchive = createServerOnlyFn(async (folderId: string | null) => {
   const { loadArchiveBootstrap } = await import("../server/archive-bootstrap.server")
@@ -147,7 +159,12 @@ function CloudSyncApp() {
   // Later client navigations return no bootstrap; keeping the first one keeps this tree mounted.
   const loaderData = Route.useLoaderData()
   const [bootstrap] = useState(loaderData)
-  const [archiveRegistry] = useState(() => (import.meta.env.SSR ? AtomRegistry.make() : registry))
+  const [archiveRegistry] = useState(() => {
+    if (!import.meta.env.SSR) return registry
+    const target = AtomRegistry.make()
+    if (loaderData) target.set(layoutAtom, loaderData.layout)
+    return target
+  })
   return (
     <ArchiveRegistryContext.Provider value={archiveRegistry}>
       {!bootstrap ? (
@@ -155,7 +172,7 @@ function CloudSyncApp() {
       ) : bootstrap.session === null ? (
         <SeededArchive target={archiveRegistry} bootstrap={bootstrap} />
       ) : (
-        <Await promise={bootstrap.listing} fallback={<ArchiveSkeleton layout="grid" />}>
+        <Await promise={bootstrap.listing} fallback={<ArchiveSkeleton layout={bootstrap.layout} />}>
           {(listing) => (
             <SeededArchive target={archiveRegistry} bootstrap={{ ...bootstrap, listing }} />
           )}
@@ -218,10 +235,13 @@ function FileBrowser() {
   const renameEntry = useAtomValue(renameEntryAtom)
   const renameValue = useAtomValue(renameValueAtom)
   const pendingDelete = useAtomValue(pendingDeleteAtom)
+  const layout = useAtomValue(layoutAtom)
   const sentinel = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const folderInput = useRef<HTMLInputElement>(null)
   const dragDepth = useRef(0)
+  const dragging = useRef<ReadonlyArray<string> | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ key: string; name: string } | null>(null)
   const [selection, setSelection] = useState<{ scope: string; ids: ReadonlySet<string> }>({
     scope: "",
     ids: new Set(),
@@ -330,6 +350,72 @@ function FileBrowser() {
     const result = await mutate(bulkAtom, { ids, action })
     if (Exit.isSuccess(result)) bulkResult(result.value)
   }
+
+  // Folder cards, rows and breadcrumbs accept entries dragged from this view (moved) and files
+  // dragged from the desktop (uploaded into that folder instead of the open one).
+  const dropTargetProps = (target: {
+    id: string | null
+    name: string
+  }): DropTargetProps | undefined => {
+    if (view !== "files") return undefined
+    const key = target.id ?? ""
+    const over = (event: DragEvent) => {
+      const internal = event.dataTransfer.types.includes(entryDragType)
+      if (!internal && !carriesFiles(event)) return
+      if (internal && (target.id === folder || dragging.current?.includes(key))) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = internal ? "move" : "copy"
+      if (dropTarget?.key !== key) setDropTarget({ key, name: target.name })
+    }
+    return {
+      "data-drop-active": dropTarget?.key === key,
+      onDragEnter: over,
+      onDragOver: over,
+      onDragLeave: (event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setDropTarget((current) => (current?.key === key ? null : current))
+      },
+      onDrop: (event) => {
+        const internal = event.dataTransfer.types.includes(entryDragType)
+        if (!internal && !carriesFiles(event)) return
+        event.preventDefault()
+        event.stopPropagation()
+        setDropTarget(null)
+        if (!internal) {
+          dragDepth.current = 0
+          registry.set(dragActiveAtom, false)
+          void mutate(uploadAtom, { parentId: target.id, source: event.dataTransfer.items })
+          return
+        }
+        const ids = dragging.current
+        dragging.current = null
+        if (!ids?.length || ids.includes(key) || target.id === folder) return
+        void mutate(bulkAtom, { ids, action: "move", parentId: target.id }).then((exit) => {
+          if (Exit.isSuccess(exit)) bulkResult(exit.value)
+        })
+      },
+    }
+  }
+  const entryDnd = (entry: Entry): EntryDnd | undefined =>
+    view === "files"
+      ? {
+          onDragStart: (event) => {
+            const ids = selected.has(entry.id) ? [...selected] : [entry.id]
+            dragging.current = ids
+            event.dataTransfer.effectAllowed = "move"
+            event.dataTransfer.setData(entryDragType, ids.join(","))
+          },
+          onDragEnd: () => {
+            dragging.current = null
+            setDropTarget(null)
+          },
+          drop:
+            entry.kind === "directory"
+              ? dropTargetProps({ id: entry.id, name: entry.name })
+              : undefined,
+        }
+      : undefined
+
   const selectionKeys = useRef({ selectAll, clearSelection })
   selectionKeys.current = { selectAll, clearSelection }
   useEffect(() => {
@@ -409,6 +495,8 @@ function FileBrowser() {
                 <FolderLink
                   folder={crumb.id}
                   aria-current={index === crumbs.length - 1 ? "page" : undefined}
+                  className="rounded-md data-[drop-active=true]:bg-amber-950/60 data-[drop-active=true]:text-amber-200 data-[drop-active=true]:ring-2 data-[drop-active=true]:ring-amber-300"
+                  {...dropTargetProps({ id: crumb.id, name: crumb.name })}
                 >
                   {crumb.name}
                 </FolderLink>
@@ -478,6 +566,15 @@ function FileBrowser() {
               </Button>
             </>
           ) : null}
+          <Button
+            size="icon"
+            variant="ghost"
+            title={layout === "grid" ? "List view" : "Grid view"}
+            aria-label={layout === "grid" ? "List view" : "Grid view"}
+            onClick={() => setLayout(layout === "grid" ? "list" : "grid")}
+          >
+            {layout === "grid" ? <List size={18} /> : <LayoutGrid size={18} />}
+          </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button size="icon" variant="ghost" aria-label="More">
@@ -707,16 +804,18 @@ function FileBrowser() {
       ) : null}
 
       {entries.length === 0 && !searching && !current.loaded && !current.error ? (
-        <SkeletonEntries layout="grid" />
+        <SkeletonEntries layout={layout} />
       ) : entries.length > 0 ? (
         <section
-          className={entryGridClass}
+          className={layout === "list" ? "grid gap-0.5" : entryGridClass}
           aria-label={searching ? "Search results" : "Folder contents"}
         >
           {entries.map((entry) => (
             <EntryCard
               key={entry.id}
               entry={entry}
+              layout={layout}
+              dnd={entryDnd(entry)}
               recycle={recycleMode}
               searchPath={searching ? searchPathById.get(entry.id) : undefined}
               selected={selected.has(entry.id)}
@@ -761,8 +860,10 @@ function FileBrowser() {
       ) : null}
 
       {dragActive ? (
-        <div className="pointer-events-none fixed inset-4 z-50 grid place-items-center rounded-xl border-2 border-ring bg-[rgba(11,12,14,0.9)] text-xl text-foreground">
-          Add to {current.directory?.name ?? "CloudSync"}
+        <div className="pointer-events-none fixed inset-2 z-50 rounded-xl border-2 border-ring">
+          <span className="absolute bottom-4 left-1/2 -translate-x-1/2 rounded-lg bg-foreground px-4 py-2 text-sm font-medium whitespace-nowrap text-background shadow-lg">
+            Add to {dropTarget?.name ?? current.directory?.name ?? "CloudSync"}
+          </span>
         </div>
       ) : null}
       <NewFolderDialog open={newFolderOpen} name={newFolderName} parentId={folder} />
@@ -825,46 +926,118 @@ function FileBrowser() {
   )
 }
 
+/** Drag-and-drop wiring for an entry, owned by the folder view. */
+interface EntryDnd {
+  readonly onDragStart?: (event: DragEvent) => void
+  readonly onDragEnd?: () => void
+  readonly drop?: DropTargetProps
+}
+
 function EntryCard({
   entry,
+  layout,
   recycle,
   searchPath,
   selected = false,
   selecting = false,
   onToggle,
+  dnd,
 }: {
   entry: Entry
+  layout: Layout
   recycle: "root" | "nested" | null
   searchPath?: string
   selected?: boolean
   selecting?: boolean
   onToggle?: (range: boolean) => void
+  dnd?: EntryDnd
 }) {
   const [broken, setBroken] = useState(false)
+  const list = layout === "list"
+  const iconSize = list ? 20 : 40
   const fallback =
     entry.kind === "directory" ? (
-      <Folder className="text-amber-300" size={52} strokeWidth={1.25} />
+      <Folder className="text-amber-300" size={list ? 22 : 52} strokeWidth={1.25} />
     ) : entry.previewKind === "image" ? (
-      <ImageIcon className="text-[#6c727d]" size={40} strokeWidth={1.2} />
+      <ImageIcon className="text-[#6c727d]" size={iconSize} strokeWidth={1.2} />
     ) : entry.previewKind === "video" ? (
-      <Video className="text-[#6c727d]" size={40} strokeWidth={1.2} />
+      <Video className="text-[#6c727d]" size={iconSize} strokeWidth={1.2} />
     ) : entry.previewKind === "pdf" ? (
-      <FileText className="text-[#6c727d]" size={40} strokeWidth={1.2} />
+      <FileText className="text-[#6c727d]" size={iconSize} strokeWidth={1.2} />
     ) : entry.mimeType?.includes("zip") ? (
-      <FileArchive className="text-[#6c727d]" size={40} strokeWidth={1.2} />
+      <FileArchive className="text-[#6c727d]" size={iconSize} strokeWidth={1.2} />
     ) : (
-      <FileIcon className="text-[#6c727d]" size={40} strokeWidth={1.2} />
+      <FileIcon className="text-[#6c727d]" size={iconSize} strokeWidth={1.2} />
     )
+  const thumbnail =
+    entry.thumbnailUrl && !broken ? (
+      <img
+        className={
+          entry.kind === "directory"
+            ? "size-full rounded-sm object-contain opacity-85"
+            : list
+              ? "size-full object-cover"
+              : "size-full object-contain"
+        }
+        src={entry.thumbnailUrl}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        draggable={false}
+        onError={() => setBroken(true)}
+      />
+    ) : (
+      fallback
+    )
+  const meta =
+    entry.kind === "directory"
+      ? `${entry.childCount} item${entry.childCount === 1 ? "" : "s"}`
+      : formatBytes(entry.size)
+  const previewBadge =
+    entry.kind === "file" && entry.previewStatus !== "ready" && entry.previewKind !== "none"
+      ? entry.previewStatus === "failed"
+        ? "Preview failed"
+        : "Processing preview"
+      : null
 
-  const cardClass =
-    "group block w-full border-0 bg-transparent p-0 text-left text-inherit outline-none"
+  const cardClass = list
+    ? "group flex min-w-0 flex-1 items-center gap-3 rounded-lg border-0 bg-transparent px-2 py-2 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    : "group block w-full border-0 bg-transparent p-0 text-left text-inherit outline-none"
   const onCardClick = (event: MouseEvent<HTMLElement>) => {
     if (onToggle && (selecting || event.metaKey || event.ctrlKey || event.shiftKey)) {
       event.preventDefault()
       onToggle(event.shiftKey)
     } else if (entry.kind === "file") registry.set(activeEntryIdAtom, entry.id)
   }
-  const card = (
+  const card = list ? (
+    <>
+      <span
+        className={`grid size-10 shrink-0 place-items-center overflow-hidden rounded-md ${entry.kind === "directory" ? "bg-amber-950/30" : "bg-[#111317]"}`}
+      >
+        {thumbnail}
+      </span>
+      <span className="grid min-w-0 flex-1 gap-0.5">
+        <span
+          className={`truncate text-sm font-medium ${entry.kind === "directory" ? "text-amber-100" : ""}`}
+        >
+          {entry.name}
+        </span>
+        {searchPath || previewBadge ? (
+          <span
+            className={`truncate text-xs ${entry.previewStatus === "failed" ? "text-destructive" : "text-muted-foreground"}`}
+          >
+            {searchPath ?? previewBadge}
+          </span>
+        ) : null}
+      </span>
+      <span className="hidden w-24 shrink-0 text-right font-mono text-xs text-muted-foreground sm:block">
+        {entry.updatedAt.slice(0, 10)}
+      </span>
+      <span className="w-20 shrink-0 text-right font-mono text-xs text-muted-foreground">
+        {meta}
+      </span>
+    </>
+  ) : (
     <>
       <div
         className={
@@ -873,22 +1046,7 @@ function EntryCard({
             : "relative grid aspect-square place-items-center overflow-hidden rounded-lg border border-border bg-[#111317] group-focus-visible:ring-2 group-focus-visible:ring-ring"
         }
       >
-        {entry.thumbnailUrl && !broken ? (
-          <img
-            className={
-              entry.kind === "directory"
-                ? "size-full rounded-sm object-contain opacity-85"
-                : "size-full object-contain"
-            }
-            src={entry.thumbnailUrl}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            onError={() => setBroken(true)}
-          />
-        ) : (
-          fallback
-        )}
+        {thumbnail}
         {entry.kind === "file" && entry.previewKind === "video" && entry.thumbnailUrl ? (
           <span className="absolute right-2 bottom-2 grid size-6 place-items-center rounded-md bg-[rgba(11,12,14,0.72)] text-foreground">
             <Video size={12} />
@@ -899,9 +1057,7 @@ function EntryCard({
             <Folder size={13} fill="currentColor" /> Folder
           </span>
         ) : null}
-        {entry.kind === "file" &&
-        entry.previewStatus !== "ready" &&
-        entry.previewKind !== "none" ? (
+        {previewBadge ? (
           <span
             className={
               entry.previewStatus === "failed"
@@ -909,7 +1065,7 @@ function EntryCard({
                 : "absolute right-2 bottom-2 rounded-sm border border-[rgba(243,241,235,0.14)] bg-[rgba(11,12,14,0.82)] px-1.5 py-1 text-xs text-muted-foreground"
             }
           >
-            {entry.previewStatus === "failed" ? "Preview failed" : "Processing preview"}
+            {previewBadge}
           </span>
         ) : null}
       </div>
@@ -924,18 +1080,23 @@ function EntryCard({
             {searchPath}
           </span>
         ) : null}
-        <span className="font-mono text-xs text-muted-foreground">
-          {entry.kind === "directory"
-            ? `${entry.childCount} item${entry.childCount === 1 ? "" : "s"}`
-            : formatBytes(entry.size)}
-        </span>
+        <span className="font-mono text-xs text-muted-foreground">{meta}</span>
       </div>
     </>
   )
+  const dropActive = dnd?.drop?.["data-drop-active"] === true
 
   return (
     <article
-      className={`group/card relative min-w-0 rounded-lg ${selected ? "ring-2 ring-ring ring-offset-4 ring-offset-background" : ""}`}
+      className={
+        list
+          ? `group/card relative flex min-w-0 items-center gap-1 rounded-lg pr-1 pl-2 hover:bg-card/60 ${selected ? "bg-card ring-1 ring-ring" : ""} ${dropActive ? "bg-amber-950/40 ring-2 ring-amber-300" : ""}`
+          : `group/card relative min-w-0 rounded-lg ${selected ? "ring-2 ring-ring ring-offset-4 ring-offset-background" : ""} ${dropActive ? "ring-2 ring-amber-300 ring-offset-4 ring-offset-background" : ""}`
+      }
+      draggable={dnd?.onDragStart ? true : undefined}
+      onDragStart={dnd?.onDragStart}
+      onDragEnd={dnd?.onDragEnd}
+      {...dnd?.drop}
     >
       {onToggle ? (
         <input
@@ -947,7 +1108,7 @@ function EntryCard({
           }}
           onChange={() => undefined}
           aria-label={`Select ${entry.name}`}
-          className={`absolute top-2 left-2 z-10 size-5 cursor-pointer accent-[var(--ring)] ${selecting ? "opacity-100" : "opacity-100 sm:opacity-0 sm:group-hover/card:opacity-100 sm:focus-visible:opacity-100"}`}
+          className={`${list ? "size-4 shrink-0" : "absolute top-2 left-2 z-10 size-5"} cursor-pointer accent-[var(--ring)] ${selecting ? "opacity-100" : "opacity-100 sm:opacity-0 sm:group-hover/card:opacity-100 sm:focus-visible:opacity-100"}`}
         />
       ) : null}
       {entry.kind === "directory" ? (
@@ -969,7 +1130,11 @@ function EntryCard({
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
-              className="absolute -right-1 bottom-0.5 grid size-7 place-items-center rounded-md border-0 bg-transparent text-muted-foreground hover:bg-card hover:text-foreground"
+              className={
+                list
+                  ? "grid size-7 shrink-0 place-items-center rounded-md border-0 bg-transparent text-muted-foreground hover:bg-card hover:text-foreground"
+                  : "absolute -right-1 bottom-0.5 grid size-7 place-items-center rounded-md border-0 bg-transparent text-muted-foreground hover:bg-card hover:text-foreground"
+              }
               size="icon-sm"
               variant="ghost"
               aria-label={`Actions for ${entry.name}`}

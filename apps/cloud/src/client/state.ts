@@ -9,7 +9,12 @@ import {
 } from "@cloudsync/domain"
 import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema, Stream } from "effect"
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity"
-import type { ArchiveBootstrap, BootstrapListing } from "../shared/archive-bootstrap"
+import {
+  type ArchiveBootstrap,
+  type BootstrapListing,
+  type Layout,
+  readLayout,
+} from "../shared/archive-bootstrap"
 import { CloudSync, refreshViewerCookies } from "./rpc"
 import {
   retryBrowserPreview,
@@ -30,6 +35,15 @@ const state = <A>(initial: A) => Atom.keepAlive(Atom.make<A>(initial))
 const archiveBootstrapAtom = state<ArchiveBootstrap | { readonly session: Session } | undefined>(
   undefined,
 )
+
+export const layoutAtom = state<Layout>(
+  readLayout(typeof document === "undefined" ? null : document.cookie),
+)
+export const setLayout = (layout: Layout) => {
+  registry.set(layoutAtom, layout)
+  // biome-ignore lint/suspicious/noDocumentCookie: the Cookie Store API is missing in older Safari and Firefox
+  document.cookie = `cloudsync-layout=${layout}; path=/; max-age=31536000; samesite=lax; secure`
+}
 
 export const seedArchive = (target: AtomRegistry.AtomRegistry, bootstrap: ArchiveBootstrap) =>
   target.set(archiveBootstrapAtom, bootstrap)

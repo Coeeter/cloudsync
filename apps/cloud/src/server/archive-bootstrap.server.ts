@@ -2,7 +2,11 @@ import { CloudSyncError, Session } from "@cloudsync/domain"
 import { getRequest, getResponseHeaders } from "@tanstack/react-start/server"
 import { Cause, Effect, ManagedRuntime, Result, Schema } from "effect"
 import { Cookies, Headers, HttpServerResponse } from "effect/unstable/http"
-import { BootstrapListing, type DeferredArchiveBootstrap } from "../shared/archive-bootstrap"
+import {
+  BootstrapListing,
+  type DeferredArchiveBootstrap,
+  readLayout,
+} from "../shared/archive-bootstrap"
 import { ServicesLive, servicesMemoMap } from "./layers"
 import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
@@ -18,6 +22,7 @@ export async function loadArchiveBootstrap(
   const request = getRequest()
   const headers = getResponseHeaders()
   headers.set("cache-control", "private, no-store")
+  const layout = readLayout(request.headers.get("cookie"))
   const session = await runtime.runPromise(
     Effect.gen(function* () {
       const auth = yield* Auth
@@ -33,7 +38,7 @@ export async function loadArchiveBootstrap(
     }),
     { signal: request.signal },
   )
-  if (!session) return { session: null }
+  if (!session) return { layout, session: null }
   const listing = runtime.runPromise(
     Effect.gen(function* () {
       const catalog = yield* Catalog
@@ -56,5 +61,5 @@ export async function loadArchiveBootstrap(
     ),
     { signal: request.signal },
   )
-  return { session: Schema.encodeSync(Session)(session), folderId, listing }
+  return { layout, session: Schema.encodeSync(Session)(session), folderId, listing }
 }
