@@ -8,7 +8,7 @@ import {
   type Session,
 } from "@cloudsync/domain"
 import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema, Stream } from "effect"
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity"
+import { AsyncResult, Atom, AtomRegistry, Reactivity } from "effect/reactivity"
 import {
   type ArchiveBootstrap,
   type BootstrapListing,
@@ -25,7 +25,45 @@ import {
 
 export const registry = AtomRegistry.make()
 
-const catalogKeys = ["catalog"]
+// Listings register per-folder keys so a change refreshes only the folders it touched. Array keys
+// are hashed one by one; a record key would also register its bare name and refresh every folder.
+const folderKey = (id: string | null) => `folder:${id ?? ""}`
+const allFolders = "folders"
+const trashKey = "trash"
+const searchKey = "search"
+// Breadcrumb ids of each listed folder. Folder cards show their child count and cover, so a change
+// inside a folder also refreshes the listings of the folders above it.
+const ancestry = new Map<string, ReadonlyArray<string | null>>()
+const touched = (folders: ReadonlyArray<string | null>, ...extra: ReadonlyArray<string>) => {
+  const keys = new Set([searchKey, ...extra])
+  for (const id of folders) {
+    keys.add(folderKey(id))
+    for (const ancestor of ancestry.get(id ?? "") ?? []) keys.add(folderKey(ancestor))
+  }
+  return [...keys]
+}
+const listingKeys = (id: string | null) => [folderKey(id), allFolders]
+
+/** Changes shown before the server confirms them: hidden entries and new names. */
+export interface PendingChange {
+  readonly hidden?: true
+  readonly name?: string
+}
+export const pendingChangesAtom = Atom.keepAlive(
+  Atom.make<ReadonlyMap<string, PendingChange>>(new Map()),
+)
+export const applyPending = (
+  entries: ReadonlyArray<Entry>,
+  pending: ReadonlyMap<string, PendingChange>,
+) =>
+  pending.size === 0
+    ? entries
+    : entries.flatMap((entry) => {
+        const change = pending.get(entry.id)
+        if (!change) return [entry]
+        if (change.hidden) return []
+        return [change.name ? ({ ...entry, name: change.name } as Entry) : entry]
+      })
 /** The server's largest page; refreshes re-fetch at most this many entries in one request. */
 const maxPageSize = 600
 
@@ -117,6 +155,14 @@ const listingPages = (
         : Effect.succeed(initialListing)
       : CloudSync.use((client) => client("catalog.list", { parentId, ...page }))
     ).pipe(
+      Effect.tap((listing) =>
+        Effect.sync(() =>
+          ancestry.set(
+            parentId ?? "",
+            listing.breadcrumbs.flatMap((crumb) => (crumb.id === parentId ? [] : [crumb.id])),
+          ),
+        ),
+      ),
       Effect.map(
         (listing) =>
           [
@@ -143,7 +189,7 @@ export const folderAtom = Atom.family((parentId: string | null) =>
       }
       return listingPages(parentId, loadedCount(get.self()))
     })
-    .pipe(Atom.withReactivity(catalogKeys), Atom.setIdleTTL("10 minutes")),
+    .pipe(Atom.withReactivity(listingKeys(parentId)), Atom.setIdleTTL("10 minutes")),
 )
 
 export const isReaderImage = (entry: Entry) =>
@@ -170,7 +216,7 @@ export const readerAtom = Atom.family((folderId: string) =>
         ),
       ),
     )
-    .pipe(Atom.withReactivity(catalogKeys), Atom.setIdleTTL("10 minutes")),
+    .pipe(Atom.withReactivity(listingKeys(folderId)), Atom.setIdleTTL("10 minutes")),
 )
 
 /** Reader route loader: null when signed out or the folder cannot be read. */
@@ -187,7 +233,7 @@ export const loadReader = (folderId: string) =>
   )
 
 export const recycleBinAtom = CloudSync.query("catalog.recycleBin", undefined, {
-  reactivityKeys: catalogKeys,
+  reactivityKeys: [trashKey],
   timeToLive: "1 minute",
 })
 
@@ -195,7 +241,7 @@ export const trashedFolderAtom = Atom.family((parentId: string) =>
   CloudSync.query(
     "catalog.list",
     { parentId, trashed: true, limit: maxPageSize },
-    { reactivityKeys: catalogKeys, timeToLive: "1 minute" },
+    { reactivityKeys: [trashKey], timeToLive: "1 minute" },
   ),
 )
 
@@ -203,7 +249,7 @@ export const moveFolderAtom = Atom.family((parentId: string | null) =>
   CloudSync.query(
     "catalog.list",
     { parentId, limit: maxPageSize },
-    { reactivityKeys: catalogKeys, timeToLive: "1 minute" },
+    { reactivityKeys: listingKeys(parentId), timeToLive: "1 minute" },
   ),
 )
 
@@ -214,7 +260,7 @@ export const searchAtom = Atom.family((parentId: string | null) =>
       if (!query) return Effect.succeed(null)
       return CloudSync.use((client) => client("catalog.search", { query, limit: 100, parentId }))
     })
-    .pipe(Atom.withReactivity(catalogKeys)),
+    .pipe(Atom.withReactivity([searchKey])),
 )
 
 export interface FolderView {
@@ -248,6 +294,7 @@ export const folderViewAtom = Atom.family((parentId: string | null) => {
     if (typeof window !== "undefined")
       get.subscribe(Atom.windowFocusSignal, () => get.refresh(pages))
     const result = get(pages)
+    const pending = get(pendingChangesAtom)
     // The worker fills in thumbnails after finalization; refresh with backoff until they land.
     if (
       typeof document !== "undefined" &&
@@ -268,7 +315,10 @@ export const folderViewAtom = Atom.family((parentId: string | null) => {
     return viewOf(result, ({ items }) => ({
       directory: items[0].directory,
       breadcrumbs: items[0].breadcrumbs,
-      entries: items.flatMap((page) => page.entries),
+      entries: applyPending(
+        items.flatMap((page) => page.entries),
+        pending,
+      ),
       hasMore: Arr.lastNonEmpty(items).nextCursor !== null,
     }))
   })
@@ -280,7 +330,7 @@ export const recycleViewAtom = Atom.family((parentId: string | null) =>
       ? viewOf(get(recycleBinAtom), (entries) => ({
           directory: null,
           breadcrumbs: [{ id: null, name: "Recycle Bin" }],
-          entries,
+          entries: applyPending(entries, get(pendingChangesAtom)),
           hasMore: false,
         }))
       : viewOf(get(trashedFolderAtom(parentId)), (listing) => ({
@@ -328,31 +378,116 @@ const revalidate = <A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
     return AtomRegistry.getResult(registry, atom).pipe(Effect.ignore)
   })
 
+interface Touched {
+  readonly folders: ReadonlyArray<string | null>
+  readonly trash?: boolean
+  /** The change spans folders the client cannot name, such as a selection from search results. */
+  readonly everywhere?: boolean
+}
+
+/** Waits for the touched listings that are on screen or cached to finish refetching. */
+const settle = ({ folders, trash }: Touched) =>
+  Effect.suspend(() => {
+    const nodes = registry.getNodes()
+    const atoms = [
+      ...folders.map((id) => folderAtom(id)),
+      ...(trash ? [recycleBinAtom] : []),
+    ].filter((atom) => nodes.has(atom))
+    return Effect.forEach(
+      atoms,
+      (atom) =>
+        AtomRegistry.getResult(
+          registry,
+          atom as Atom.Atom<AsyncResult.AsyncResult<unknown, unknown>>,
+          {
+            suspendOnWaiting: true,
+          },
+        ).pipe(Effect.ignore),
+      { concurrency: "unbounded", discard: true },
+    )
+  })
+
+/**
+ * A catalog mutation that refreshes only the listings it touched. Optimistic changes show at
+ * once; after a success they stay until those listings refetch, so nothing flickers back.
+ */
 const catalogFn = <Arg, A, E>(
   run: (arg: Arg, client: CloudSync["Service"]) => Effect.Effect<A, E>,
+  touches: (arg: Arg, result: A) => Touched,
+  optimistic: (arg: Arg) => ReadonlyArray<readonly [string, PendingChange]> = () => [],
 ) =>
-  CloudSync.runtime.fn((arg: Arg) => CloudSync.use((client) => run(arg, client)), {
-    reactivityKeys: catalogKeys,
+  CloudSync.runtime.fn((arg: Arg) => {
+    const changes = optimistic(arg)
+    const update = (apply: (next: Map<string, PendingChange>) => void) =>
+      Effect.sync(() =>
+        registry.update(pendingChangesAtom, (current) => {
+          const next = new Map(current)
+          apply(next)
+          return next
+        }),
+      )
+    return update((next) => {
+      for (const [id, change] of changes) next.set(id, change)
+    }).pipe(
+      Effect.andThen(CloudSync.use((client) => run(arg, client))),
+      Effect.tap((result) => {
+        const scope = touches(arg, result)
+        return Reactivity.invalidate(
+          touched(
+            scope.folders,
+            ...(scope.trash ? [trashKey] : []),
+            ...(scope.everywhere ? [allFolders] : []),
+          ),
+        ).pipe(Effect.andThen(settle(scope)))
+      }),
+      Effect.ensuring(
+        update((next) => {
+          for (const [id] of changes) next.delete(id)
+        }),
+      ),
+    )
   })
+
+const hide = (ids: ReadonlyArray<string>) => ids.map((id) => [id, { hidden: true }] as const)
+const andSelf = (entry: Entry) => (entry.kind === "directory" ? [entry.id] : [])
 
 export const createFolderAtom = catalogFn(
   (input: { parentId: string | null; name: string }, client) =>
     client("catalog.createFolder", input),
+  (input) => ({ folders: [input.parentId] }),
 )
-export const renameAtom = catalogFn((input: { id: string; name: string }, client) =>
-  client("catalog.rename", input),
+export const renameAtom = catalogFn(
+  (input: { entry: Entry; name: string }, client) =>
+    client("catalog.rename", { id: input.entry.id, name: input.name }),
+  ({ entry }) => ({ folders: [entry.parentId, ...andSelf(entry)] }),
+  ({ entry, name }) => [[entry.id, { name }]],
 )
-export const moveAtom = catalogFn((input: { id: string; parentId: string | null }, client) =>
-  client("catalog.move", input),
+export const moveAtom = catalogFn(
+  (input: { entry: Entry; parentId: string | null }, client) =>
+    client("catalog.move", { id: input.entry.id, parentId: input.parentId }),
+  ({ entry, parentId }) => ({ folders: [entry.parentId, parentId, ...andSelf(entry)] }),
+  ({ entry, parentId }) => (entry.parentId === parentId ? [] : hide([entry.id])),
 )
-export const trashAtom = catalogFn((id: string, client) => client("catalog.trash", { id }))
-export const restoreAtom = catalogFn((id: string, client) => client("catalog.restore", { id }))
-export const deletePermanentlyAtom = catalogFn((id: string, client) =>
-  client("catalog.deletePermanently", { id }),
+export const trashAtom = catalogFn(
+  (entry: Entry, client) => client("catalog.trash", { id: entry.id }),
+  (entry) => ({ folders: [entry.parentId], trash: true }),
+  (entry) => hide([entry.id]),
 )
-export const retryPreviewAtom = CloudSync.runtime.fn((entry: Entry) => retryBrowserPreview(entry), {
-  reactivityKeys: catalogKeys,
-})
+export const restoreAtom = catalogFn(
+  (entry: Entry, client) => client("catalog.restore", { id: entry.id }),
+  (_, restored) => ({ folders: [restored.parentId], trash: true }),
+  (entry) => hide([entry.id]),
+)
+export const deletePermanentlyAtom = catalogFn(
+  (entry: Entry, client) => client("catalog.deletePermanently", { id: entry.id }),
+  () => ({ folders: [], trash: true }),
+  (entry) => hide([entry.id]),
+)
+export const retryPreviewAtom = CloudSync.runtime.fn((entry: Entry) =>
+  retryBrowserPreview(entry).pipe(
+    Effect.tap(() => Reactivity.invalidate(touched([entry.parentId]))),
+  ),
+)
 
 export const downloadAtom = CloudSync.runtime.fn(
   (id: string) =>
@@ -368,8 +503,23 @@ export const selectionIdsAtom = CloudSync.runtime.fn(
 )
 
 export const bulkAtom = catalogFn(
-  (input: { ids: ReadonlyArray<string>; action: BulkAction; parentId?: string | null }, client) =>
-    client("catalog.bulk", input),
+  (
+    input: {
+      ids: ReadonlyArray<string>
+      action: BulkAction
+      parentId?: string | null
+      /** The folder the selection was made in; undefined for a selection from search results. */
+      from?: string | null
+    },
+    client,
+  ) => client("catalog.bulk", { ids: input.ids, action: input.action, parentId: input.parentId }),
+  ({ action, parentId, from }) => ({
+    folders: action === "move" ? [from ?? null, parentId ?? null] : [from ?? null],
+    trash: action !== "move",
+    everywhere: from === undefined || action === "restore",
+  }),
+  ({ ids, action, parentId, from }) =>
+    action === "move" && (from === undefined || from === parentId) ? [] : hide(ids),
 )
 
 const recordArchive = (download: ArchiveDownload) =>
@@ -454,7 +604,13 @@ export const uploadAtom = CloudSync.runtime.fn(
           }),
         ),
       { concurrency: 4, discard: true },
-    ).pipe(Effect.ensuring(Atom.set(uploadProgressAtom, null)))
+    ).pipe(
+      Effect.ensuring(
+        Atom.set(uploadProgressAtom, null).pipe(
+          Effect.andThen(Reactivity.invalidate(touched([parentId]))),
+        ),
+      ),
+    )
     if (failures.length > 0) {
       yield* Atom.set(
         errorAtom,
@@ -462,7 +618,7 @@ export const uploadAtom = CloudSync.runtime.fn(
       )
     }
   }),
-  { reactivityKeys: catalogKeys, concurrent: true },
+  { concurrent: true },
 )
 
 /** Runs a mutation from an event handler; a failure is shown in the error banner. */

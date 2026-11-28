@@ -98,7 +98,9 @@ import {
   mutate,
   newFolderNameAtom,
   newFolderOpenAtom,
+  applyPending,
   layoutAtom,
+  pendingChangesAtom,
   pendingDeleteAtom,
   recycleViewAtom,
   registry,
@@ -236,6 +238,7 @@ function FileBrowser() {
   const renameValue = useAtomValue(renameValueAtom)
   const pendingDelete = useAtomValue(pendingDeleteAtom)
   const layout = useAtomValue(layoutAtom)
+  const pending = useAtomValue(pendingChangesAtom)
   const sentinel = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const folderInput = useRef<HTMLInputElement>(null)
@@ -299,7 +302,12 @@ function FileBrowser() {
   const searchResults = searchResponse?.results ?? []
   const searchTruncated = searchResponse?.truncated ?? false
   const searchLoading = searching && (search.waiting || debouncedQuery !== query)
-  const entries = searching ? searchResults.map((result) => result.entry) : current.entries
+  const entries = searching
+    ? applyPending(
+        searchResults.map((result) => result.entry),
+        pending,
+      )
+    : current.entries
   const searchPathById = new Map(
     searchResults.map((result) => [result.entry.id, result.parentPath]),
   )
@@ -346,8 +354,10 @@ function FileBrowser() {
         `${result.failed.length} item${result.failed.length === 1 ? "" : "s"} failed: ${result.failed[0]?.message}`,
       )
   }
+  // A search spans folders, so its selection has no single folder to refresh.
+  const selectionFrom = searching ? undefined : folder
   const runBulk = async (ids: ReadonlyArray<string>, action: BulkAction) => {
-    const result = await mutate(bulkAtom, { ids, action })
+    const result = await mutate(bulkAtom, { ids, action, from: selectionFrom })
     if (Exit.isSuccess(result)) bulkResult(result.value)
   }
 
@@ -390,7 +400,12 @@ function FileBrowser() {
         const ids = dragging.current
         dragging.current = null
         if (!ids?.length || ids.includes(key) || target.id === folder) return
-        void mutate(bulkAtom, { ids, action: "move", parentId: target.id }).then((exit) => {
+        void mutate(bulkAtom, {
+          ids,
+          action: "move",
+          parentId: target.id,
+          from: selectionFrom,
+        }).then((exit) => {
           if (Exit.isSuccess(exit)) bulkResult(exit.value)
         })
       },
@@ -882,6 +897,7 @@ function FileBrowser() {
             <MovePicker
               source={null}
               ids={bulkMove}
+              from={selectionFrom}
               onBulkResult={bulkResult}
               close={() => setBulkMove(null)}
             />
@@ -1145,7 +1161,7 @@ function EntryCard({
           <DropdownMenuContent align="end">
             {recycle ? (
               <>
-                <DropdownMenuItem onSelect={() => void mutate(restoreAtom, entry.id)}>
+                <DropdownMenuItem onSelect={() => void mutate(restoreAtom, entry)}>
                   <RotateCcw /> Restore
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -1283,7 +1299,7 @@ function RenameDialog({ entry, value }: { entry: Entry | null; value: string }) 
               registry.set(renameEntryAtom, null)
               return
             }
-            void mutate(renameAtom, { id: entry.id, name: value.trim() }).then((exit) => {
+            void mutate(renameAtom, { entry, name: value.trim() }).then((exit) => {
               if (Exit.isSuccess(exit)) registry.set(renameEntryAtom, null)
             })
           }}
@@ -1346,7 +1362,7 @@ function DeleteDialog({ pending }: { pending: { entry: Entry; permanent: boolean
             onClick={() => {
               if (!pending) return
               const atom = pending.permanent ? deletePermanentlyAtom : trashAtom
-              void mutate(atom, pending.entry.id).then((exit) => {
+              void mutate(atom, pending.entry).then((exit) => {
                 if (Exit.isFailure(exit)) return
                 registry.set(pendingDeleteAtom, null)
                 registry.set(activeEntryIdAtom, null)
@@ -1561,11 +1577,13 @@ function MovePicker({
   source,
   close,
   ids,
+  from,
   onBulkResult,
 }: {
   source: Entry | null
   close: () => void
   ids?: ReadonlyArray<string>
+  from?: string | null
   onBulkResult?: (result: BulkResult) => void
 }) {
   const folderId = useAtomValue(moveFolderIdAtom)
@@ -1623,14 +1641,16 @@ function MovePicker({
           disabled={busy || unchanged || !listing}
           onClick={() => {
             if (ids)
-              void mutate(bulkAtom, { ids, action: "move", parentId: folderId }).then((exit) => {
-                if (Exit.isSuccess(exit)) {
-                  onBulkResult?.(exit.value)
-                  close()
-                }
-              })
+              void mutate(bulkAtom, { ids, action: "move", parentId: folderId, from }).then(
+                (exit) => {
+                  if (Exit.isSuccess(exit)) {
+                    onBulkResult?.(exit.value)
+                    close()
+                  }
+                },
+              )
             else if (source)
-              void mutate(moveAtom, { id: source.id, parentId: folderId }).then((exit) => {
+              void mutate(moveAtom, { entry: source, parentId: folderId }).then((exit) => {
                 if (Exit.isSuccess(exit)) close()
               })
           }}
