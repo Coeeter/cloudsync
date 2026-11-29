@@ -1,11 +1,20 @@
 import { randomUUID } from "node:crypto"
 import { nextAvailableName, numberingBase, sanitizeRelativePath } from "@cloudsync/core"
-import { constraintOf, Database, type DatabaseFailure, entries, type EntryRow } from "@cloudsync/db"
+import { constraintOf, Database, type DatabaseFailure, type EntryRow, entries } from "@cloudsync/db"
 import type { BulkAction, CloudSyncError } from "@cloudsync/domain"
 import { and, eq, isNull, type SQL, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { invalidInput, notFound } from "../errors"
-import { compareEntries, compareNames } from "../services/ordering"
+import {
+  type Cursor,
+  compareEntries,
+  compareIds,
+  compareListingEntries,
+  compareNames,
+  encodeCursor,
+  kindRank,
+  sortKey,
+} from "../services/ordering"
 
 export type { EntryRow }
 
@@ -20,6 +29,12 @@ type SelectionRow = AncestorRow &
 
 export const now = () => new Date().toISOString().replace(/(\.\d{3})Z$/, "$1000Z")
 export const normalize = (name: string) => name.normalize("NFC").toLocaleLowerCase("en")
+/** Every column derived from a name; set together wherever a name is written. */
+export const named = (name: string) => ({
+  name,
+  normalizedName: normalize(name),
+  sortKey: sortKey(name),
+})
 export function validName(name: string): string {
   if (!name || name === "." || name === ".." || /[/\\\0]/.test(name))
     throw invalidInput("That name cannot be used")
@@ -51,21 +66,50 @@ const asCatalogError = <E>(error: E): E | CloudSyncError => {
 }
 
 /**
- * Offers each active entry's cover (itself if it has a thumbnail, else a folder's own cover) to
- * its parent and every ancestor that has no cover yet. Ancestors that already have one keep it,
- * so this touches only the chain above each entry.
+ * Folders from these up to the root, ordered so every folder comes after its children on the
+ * chains, which is the order their covers must be recomputed in.
  */
-export const adoptCovers = (entryIds: ReadonlyArray<string>): SQL =>
-  sql`WITH RECURSIVE src(id,parentId,cover) AS (
-     SELECT e.id,e.parentId,coalesce(CASE WHEN e.thumbnailKey IS NOT NULL THEN e.id END,s.coverId)
-     FROM entries e LEFT JOIN directory_stats s ON s.id=e.id
-     WHERE e.id IN (SELECT value FROM json_each(${ids(entryIds)})) AND e.deletedAt IS NULL AND e.deleting=0
-   ), up(id,cover) AS (
-     SELECT parentId,cover FROM src WHERE parentId IS NOT NULL AND cover IS NOT NULL
-     UNION SELECT e.parentId,u.cover FROM entries e JOIN up u ON e.id=u.id
-     WHERE e.parentId IS NOT NULL
-   ) UPDATE directory_stats SET coverId=(SELECT cover FROM up WHERE up.id=directory_stats.id LIMIT 1)
-   WHERE coverId IS NULL AND id IN (SELECT id FROM up)`
+export const coverChain = (folderIds: ReadonlyArray<string | null>) =>
+  Effect.gen(function* () {
+    const folders = [...new Set(folderIds.filter((id): id is string => !!id))]
+    if (!folders.length) return []
+    const { db } = yield* Database
+    const rows = yield* db.all<{ id: string; depth: number }>(sql`WITH RECURSIVE up(id,depth) AS (
+        SELECT value,0 FROM json_each(${ids(folders)})
+        UNION SELECT e.parentId,u.depth+1 FROM entries e JOIN up u ON e.id=u.id WHERE e.parentId IS NOT NULL
+      ) SELECT id,max(depth) AS depth FROM up GROUP BY id ORDER BY depth`)
+    return rows.map((found) => found.id)
+  })
+
+/**
+ * Sets each folder's cover, in the given order: itself if it has its own thumbnail, else its
+ * first file with a thumbnail in display order, else the cover of its first subfolder that has
+ * one. Each is an indexed lookup that stops at the first match.
+ */
+export const coverStatements = (folderIds: ReadonlyArray<string>) =>
+  folderIds.map(
+    (id) => sql`UPDATE directory_stats SET coverId=next.coverId FROM (SELECT CASE
+      WHEN (SELECT thumbnailKey FROM entries WHERE id=${id}) IS NOT NULL THEN ${id}
+      ELSE coalesce(
+        (SELECT c.id FROM entries c INDEXED BY entries_cover
+          WHERE c.parentId=${id} AND c.kind='file' AND c.deletedAt IS NULL AND c.deleting=0
+          AND c.thumbnailKey IS NOT NULL AND c.sortKey IS NOT NULL ORDER BY c.sortKey,c.id LIMIT 1),
+        (SELECT s.coverId FROM entries c INDEXED BY entries_listing JOIN directory_stats s ON s.id=c.id
+          WHERE c.parentId=${id} AND c.kind='directory' AND c.deletedAt IS NULL AND c.deleting=0
+          AND c.sortKey IS NOT NULL AND s.coverId IS NOT NULL ORDER BY c.sortKey,c.id LIMIT 1)
+      ) END AS coverId) AS next WHERE directory_stats.id=${id}
+        AND directory_stats.coverId IS NOT next.coverId
+        AND NOT EXISTS(SELECT 1 FROM entries INDEXED BY entries_pending_sort
+          WHERE parentId=${id} AND sortKey IS NULL AND deletedAt IS NULL AND deleting=0)`,
+  )
+
+/** Recomputes the covers of these folders and everything above them, after a change commits. */
+export const refreshCovers = (folderIds: ReadonlyArray<string | null>) =>
+  Effect.gen(function* () {
+    const { batch } = yield* Database
+    for (const part of chunks(yield* coverChain(folderIds), 200))
+      yield* batch(coverStatements(part))
+  })
 
 export const row = (id: string) =>
   Effect.gen(function* () {
@@ -113,6 +157,52 @@ export const children = (id: string | null, trashed = false) =>
           trashed ? undefined : isNull(entries.deletedAt),
         ),
       )
+  })
+
+/**
+ * One page of a folder in display order. Active folders page straight off the listing index;
+ * trash views are small and sorted after the read.
+ */
+export const listPage = (
+  parentId: string | null,
+  options: { readonly trashed: boolean; readonly cursor: Cursor | null; readonly limit: number },
+) =>
+  Effect.gen(function* () {
+    const { db } = yield* Database
+    const { cursor, limit } = options
+    const [pending] = options.trashed
+      ? []
+      : yield* db.all(sql`SELECT 1 FROM entries INDEXED BY entries_pending_sort
+          WHERE parentId IS ${parentId} AND sortKey IS NULL AND deletedAt IS NULL AND deleting=0 LIMIT 1`)
+    const after = cursor
+      ? sql`AND (kind,sortKey,id)>(${cursor.rank === 0 ? "directory" : "file"},${cursor.sortKey},${cursor.id})`
+      : sql``
+    let rows: ReadonlyArray<EntryRow>
+    if (options.trashed || pending) {
+      const all =
+        options.trashed && !parentId
+          ? yield* db.all<EntryRow>(
+              sql`SELECT * FROM entries WHERE deletedAt IS NOT NULL AND trashRootId=id AND deleting=0`,
+            )
+          : yield* children(parentId, options.trashed)
+      rows = (
+        cursor
+          ? all.filter(
+              (entry) =>
+                (kindRank(entry.kind) - cursor.rank ||
+                  compareIds(entry.sortKey ?? sortKey(entry.name), cursor.sortKey) ||
+                  compareIds(entry.id, cursor.id)) > 0,
+            )
+          : all
+      ).sort(compareListingEntries)
+    } else {
+      rows =
+        yield* db.all<EntryRow>(sql`SELECT * FROM entries INDEXED BY entries_listing WHERE parentId IS ${parentId}
+        AND deletedAt IS NULL AND deleting=0 ${after} ORDER BY kind,sortKey,id LIMIT ${limit + 1}`)
+    }
+    const page = rows.slice(0, limit)
+    const last = page.at(-1)
+    return { page, nextCursor: rows.length > limit && last ? encodeCursor(last) : null }
   })
 
 /**
@@ -188,10 +278,10 @@ export const createDirectory = (parentId: string | null, requested: string) =>
     const name = yield* withFreeName(parentId, created.name, created.id, (candidate) =>
       db
         .insert(entries)
-        .values({ ...created, name: candidate, normalizedName: normalize(candidate) })
+        .values({ ...created, ...named(candidate) })
         .pipe(Effect.as(candidate)),
     )
-    return { ...created, name, normalizedName: normalize(name) }
+    return { ...created, ...named(name) }
   })
 
 export const relocate = (id: string, requestedName?: string, destination?: string | null) =>
@@ -199,8 +289,9 @@ export const relocate = (id: string, requestedName?: string, destination?: strin
     const { db, batch } = yield* Database
     const current = yield* visible(id)
     const parentId = destination === undefined ? current.parentId : destination
-    const moving = parentId !== current.parentId
     const updatedAt = now()
+    // The order or contents of these folders change, so their chains' covers may too.
+    const covered = coverStatements(yield* coverChain([current.parentId, parentId]))
     const name = yield* withFreeName(
       parentId,
       yield* checkedName(requestedName ?? current.name),
@@ -209,18 +300,17 @@ export const relocate = (id: string, requestedName?: string, destination?: strin
         batch([
           db
             .update(entries)
-            .set({ parentId, name: candidate, normalizedName: normalize(candidate), updatedAt })
+            .set({ parentId, ...named(candidate), updatedAt })
             .where(and(eq(entries.id, id), isActive))
             .returning({ id: entries.id }),
-          ...(moving ? [adoptCovers([id])] : []),
+          ...covered,
         ]).pipe(
           Effect.flatMap(([updated]) =>
             updated?.length ? Effect.succeed(candidate) : Effect.fail(notFound()),
           ),
         ),
     )
-    if (moving) yield* releaseCovers([current.parentId])
-    return { ...current, parentId, name, normalizedName: normalize(name), updatedAt }
+    return { ...current, parentId, ...named(name), updatedAt }
   })
 
 export const trash = (id: string) =>
@@ -232,8 +322,8 @@ export const trash = (id: string) =>
       sql`UPDATE entries SET originalParentId=parentId WHERE id=${id}`,
       sql`${subtree(id)} UPDATE entries SET deletedAt=${date},trashRootId=${id},updatedAt=${date}
         WHERE id IN (SELECT id FROM tree)`,
+      ...coverStatements(yield* coverChain([current.parentId])),
     ])
-    yield* releaseCovers([current.parentId])
   })
 
 /** Renames members of restored folders that would collide inside the folder they return to. */
@@ -254,8 +344,8 @@ function memberRenames(members: ReadonlyArray<EntryRow>, roots: ReadonlySet<stri
 
 const renameStatement = (renames: ReadonlyArray<{ id: string; name: string }>) =>
   sql`UPDATE entries SET name=json_extract(c.value,'$.name'),
-    normalizedName=json_extract(c.value,'$.normalizedName')
-    FROM json_each(${JSON.stringify(renames.map((r) => ({ ...r, normalizedName: normalize(r.name) })))}) c
+    normalizedName=json_extract(c.value,'$.normalizedName'),sortKey=json_extract(c.value,'$.sortKey')
+    FROM json_each(${JSON.stringify(renames.map((r) => ({ ...r, ...named(r.name) })))}) c
     WHERE entries.id=json_extract(c.value,'$.id')`
 
 const restoreTarget = (originalParentId: string | null) =>
@@ -279,20 +369,21 @@ export const restore = (id: string) =>
     const name = yield* withFreeName(parentId, root.name, id, (candidate) =>
       batch([
         ...chunks(renames).map(renameStatement),
-        sql`UPDATE entries SET parentId=${parentId},name=${candidate},
-          normalizedName=${normalize(candidate)} WHERE id=${id}`,
+        db
+          .update(entries)
+          .set({ parentId, ...named(candidate) })
+          .where(eq(entries.id, id)),
         sql`UPDATE entries SET deletedAt=NULL,trashRootId=NULL,originalParentId=NULL,updatedAt=${date}
           WHERE trashRootId=${id}`,
-        // Items trashed separately before this folder was share its trash root and return too,
-        // so every returning thumbnail is offered, not just the folder's own cover.
-        ...chunks([id, ...members.filter((m) => m.thumbnailKey).map((m) => m.id)]).map(adoptCovers),
       ]).pipe(Effect.as(candidate)),
     )
+    // Items trashed separately before this folder was share its trash root and return with it,
+    // so covers inside the restored folder can change too, not only above it.
+    yield* refreshCovers([parentId, ...members.map((member) => member.parentId)])
     return {
       ...root,
       parentId,
-      name,
-      normalizedName: normalize(name),
+      ...named(name),
       deletedAt: null,
       trashRootId: null,
       updatedAt: date,
@@ -344,8 +435,9 @@ const moveStatement = (
   date: string,
 ) =>
   sql`UPDATE entries SET parentId=json_extract(c.value,'$.parentId'),name=json_extract(c.value,'$.name'),
-    normalizedName=json_extract(c.value,'$.normalizedName'),updatedAt=${date}
-    FROM json_each(${JSON.stringify(moves.map((m) => ({ ...m, normalizedName: normalize(m.name) })))}) c
+    normalizedName=json_extract(c.value,'$.normalizedName'),sortKey=json_extract(c.value,'$.sortKey'),
+    updatedAt=${date}
+    FROM json_each(${JSON.stringify(moves.map((m) => ({ ...m, ...named(m.name) })))}) c
     WHERE entries.id=json_extract(c.value,'$.id')`
 
 export const bulk = (
@@ -394,7 +486,8 @@ export const bulk = (
     else {
       let moves: { id: string; parentId: string | null; name: string }[] = []
       let renames: { id: string; name: string }[] = []
-      let returning: string[] = []
+      // Folders whose contents change, so the covers on their chains are recomputed afterwards.
+      const changed: (string | null)[] = []
       if (action === "move") {
         if (destination === undefined) return yield* invalidInput("Choose a destination")
         yield* directory(destination)
@@ -415,7 +508,7 @@ export const bulk = (
           vacated.push(moving.parentId)
           moves.push({ id: moving.id, parentId: destination, name: moving.name })
         }
-        returning = moves.map((move) => move.id)
+        changed.push(destination)
       } else {
         const rootIds = new Set(eligible.map((r) => r.row.id))
         for (const { row: root } of eligible)
@@ -428,9 +521,9 @@ export const bulk = (
           const members = yield* db.all<EntryRow>(sql`SELECT * FROM entries
             WHERE trashRootId IN (SELECT value FROM json_each(${ids(batchIds)})) AND deleting=0`)
           renames = [...renames, ...memberRenames(members, rootIds)]
-          returning = [...returning, ...members.filter((m) => m.thumbnailKey).map((m) => m.id)]
+          for (const member of members) changed.push(member.parentId)
         }
-        returning = [...rootIds, ...returning]
+        changed.push(...moves.map((move) => move.parentId))
       }
       const statements = (pending: typeof moves) => [
         ...chunks(renames).map(renameStatement),
@@ -443,7 +536,6 @@ export const bulk = (
                 updatedAt=${date} WHERE trashRootId IN (SELECT value FROM json_each(${ids(batchIds)})) AND deleting=0`,
             )
           : []),
-        ...chunks(returning).map(adoptCovers),
       ]
       if (moves.length || renames.length) {
         const attempt = yield* Effect.result(batch(statements(moves)))
@@ -454,8 +546,9 @@ export const bulk = (
           yield* batch(statements(moves)).pipe(Effect.mapError(asCatalogError))
         }
       }
+      vacated.push(...changed)
     }
-    yield* releaseCovers(vacated)
+    yield* refreshCovers(vacated)
     return { succeeded, failed }
   })
 
@@ -482,51 +575,21 @@ export const summaries = (folders: ReadonlyArray<EntryRow>) =>
     return found
   })
 
-/**
- * Repairs the covers of these folders and their ancestors after entries left them: a cover
- * that is no longer an active descendant is replaced by any direct child with a thumbnail, or
- * else any child folder's cover. Folders whose cover is still valid are untouched.
- */
-export const releaseCovers = (parentIds: ReadonlyArray<string | null>) =>
-  Effect.gen(function* () {
-    const folders = [...new Set(parentIds.filter((id): id is string => !!id))]
-    if (!folders.length) return
-    const { db, batch } = yield* Database
-    const ancestors = yield* db.all<{ id: string; depth: number; coverId: string | null }>(
-      sql`WITH RECURSIVE up(id,depth) AS (
-         SELECT value,0 FROM json_each(${ids(folders)})
-         UNION SELECT e.parentId,u.depth+1 FROM entries e JOIN up u ON e.id=u.id
-         WHERE e.parentId IS NOT NULL
-       ) SELECT u.id,max(u.depth) AS depth,s.coverId FROM up u
-       JOIN directory_stats s ON s.id=u.id GROUP BY u.id`,
-    )
-    const covers = [...new Set(ancestors.flatMap((a) => (a.coverId ? [a.coverId] : [])))]
-    const reached = new Set(
-      (yield* db.all<{ cover: string; id: string }>(sql`WITH RECURSIVE up(cover,id) AS (
-           SELECT id,parentId FROM entries
-           WHERE id IN (SELECT value FROM json_each(${ids(covers)})) AND deletedAt IS NULL AND deleting=0
-           UNION SELECT u.cover,e.parentId FROM entries e JOIN up u ON e.id=u.id
-           WHERE e.deletedAt IS NULL AND e.deleting=0 AND e.parentId IS NOT NULL
-         ) SELECT cover,id FROM up WHERE id IS NOT NULL`)).map((r) => `${r.cover}/${r.id}`),
-    )
-    const stale = ancestors
-      .filter((a) => a.coverId && !reached.has(`${a.coverId}/${a.id}`))
-      .sort((left, right) => left.depth - right.depth)
-    // Bottom-up in one transaction, so each folder can take a child folder's repaired cover.
-    yield* batch(
-      stale.map(
-        (a) => sql`UPDATE directory_stats SET coverId=coalesce(
-           (SELECT id FROM entries INDEXED BY entries_parent
-            WHERE parentId=${a.id} AND deletedAt IS NULL AND deleting=0
-            AND thumbnailKey IS NOT NULL LIMIT 1),
-           (SELECT s.coverId FROM entries e INDEXED BY entries_parent
-            JOIN directory_stats s ON s.id=e.id
-            WHERE e.parentId=${a.id} AND e.deletedAt IS NULL AND e.deleting=0 AND s.coverId IS NOT NULL
-            LIMIT 1)
-         ) WHERE id=${a.id} AND coverId IS ${a.coverId}`,
-      ),
-    )
-  })
+// A match without a slash must occur inside one name. Walk up from indexed candidates,
+// discarding descendants of matching folders and anything outside the requested scope.
+const indexedPaths = (needle: string, parentId: string | null) => {
+  const phrase = `"${needle.replaceAll('"', '""')}"`
+  return sql`WITH RECURSIVE matches(id,parentId,path) AS (
+    SELECT e.id,e.parentId,e.name FROM entry_names
+    CROSS JOIN entries e ON e.rowid=entry_names.rowid
+    WHERE entry_names MATCH ${phrase} AND e.deletedAt IS NULL AND e.deleting=0
+    UNION ALL
+    SELECT m.id,e.parentId,e.name||'/'||m.path FROM matches m
+    JOIN entries e ON e.id=m.parentId
+    WHERE m.parentId IS NOT ${parentId} AND e.deletedAt IS NULL AND e.deleting=0
+      AND instr(e.normalizedName,${needle})=0
+  ) SELECT id,path FROM matches WHERE parentId IS ${parentId}`
+}
 
 export const paths = (query: string, parentId: string | null = null) =>
   Effect.gen(function* () {
@@ -539,7 +602,16 @@ export const paths = (query: string, parentId: string | null = null) =>
       (!scope[0] || scope[0].kind !== "directory" || scope.some((r) => r.deletedAt || r.deleting))
     )
       return yield* notFound("Search folder not found")
-    const rows = yield* db.all<{ id: string; path: string }>(sql`WITH RECURSIVE paths AS (
+    const canUseIndex = !needle.includes("/") && !needle.includes("\0") && [...needle].length >= 3
+    const [pending] = canUseIndex
+      ? yield* db.all(
+          sql`SELECT 1 FROM entries INDEXED BY entries_pending_sort WHERE sortKey IS NULL LIMIT 1`,
+        )
+      : []
+    const queryPaths =
+      canUseIndex && !pending
+        ? indexedPaths(needle, parentId)
+        : sql`WITH RECURSIVE paths AS (
         SELECT id,name AS path,normalizedName AS searchPath,instr(normalizedName,${needle})>0 AS matched
         FROM entries WHERE parentId IS ${parentId} AND deletedAt IS NULL AND deleting=0
         UNION ALL
@@ -547,7 +619,8 @@ export const paths = (query: string, parentId: string | null = null) =>
           instr(p.searchPath||'/'||e.normalizedName,${needle})>0
         FROM entries e JOIN paths p ON e.parentId=p.id
         WHERE p.matched=0 AND e.deletedAt IS NULL AND e.deleting=0
-      ) SELECT id,path FROM paths WHERE matched=1`)
+      ) SELECT id,path FROM paths WHERE matched=1`
+    const rows = yield* db.all<{ id: string; path: string }>(queryPaths)
     const prefix = scope.length
       ? `${scope
           .slice()
@@ -685,6 +758,6 @@ export function makeEntry(
     createdAt: date,
     updatedAt: date,
     ...input,
-    normalizedName: normalize(input.name),
+    ...named(input.name),
   }
 }

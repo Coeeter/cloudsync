@@ -1,14 +1,15 @@
-import { beforeAll, afterAll, describe, expect, it } from "bun:test"
+import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { execFile } from "node:child_process"
-import { mkdtemp, writeFile, rm } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { createHash, randomUUID } from "node:crypto"
 import { CloudSyncRpcs, type Entry } from "@cloudsync/domain"
 import { type Effect, Layer, ManagedRuntime, Scope } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { RpcClient, RpcSerialization } from "effect/rpc"
+
 const url = process.env.CLOUDSYNC_E2E_URL
 const enabled = !!url && ["localhost", "127.0.0.1"].includes(new URL(url).hostname)
 const runtime = ManagedRuntime.make(
@@ -157,12 +158,14 @@ suite("Workers RPC with real local D1 and S3", () => {
     expect(album?.childCount).toBe(64)
     const path = (url: string | null | undefined) => (url ? new URL(url).pathname : null)
     const cover = images.find((image) => path(image.thumbnailUrl) === path(album?.thumbnailUrl))
-    expect(cover).toBeDefined()
+    expect(cover?.name).toBe("0.png")
     await call("catalog.trash", { id: cover?.id as string })
     const after = (await call("catalog.list", { parentId: covers[0]?.id as string })).entries[0]
     expect(after?.childCount).toBe(63)
     expect(after?.thumbnailUrl).toBeTruthy()
-    expect(path(after?.thumbnailUrl)).not.toBe(path(cover?.thumbnailUrl))
+    expect(path(after?.thumbnailUrl)).toBe(
+      path(images.find((image) => image.name === "1.png")?.thumbnailUrl),
+    )
   }, 60_000)
   it("finalizes a burst of uploads into one new nested folder without conflicts", async () => {
     const results = await Promise.all(

@@ -36,8 +36,18 @@ export const entries = sqliteTable(
     deleting: integer().default(0).notNull(),
     createdAt: text().notNull(),
     updatedAt: text().notNull(),
+    sortKey: text(),
   },
   (table) => [
+    index("entries_listing")
+      .on(table.parentId, table.kind, table.sortKey, table.id)
+      .where(sql`deletedAt IS NULL AND deleting=0`),
+    index("entries_pending_sort").on(table.parentId, table.id).where(sql`sortKey IS NULL`),
+    index("entries_cover")
+      .on(table.parentId, table.sortKey, table.id)
+      .where(
+        sql`kind='file' AND deletedAt IS NULL AND deleting=0 AND thumbnailKey IS NOT NULL AND sortKey IS NOT NULL`,
+      ),
     index("entries_deleting").on(table.id).where(sql`deleting=1`),
     index("entries_trash_roots").on(table.deletedAt).where(sql`trashRootId=id AND deleting=0`),
     index("entries_trash").on(table.trashRootId, table.deletedAt),

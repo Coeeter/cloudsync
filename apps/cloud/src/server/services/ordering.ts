@@ -29,26 +29,51 @@ export function compareEntries(left: Sortable, right: Sortable): number {
   )
 }
 
-export function comparePaths(
-  left: { readonly path: string; readonly id: string },
-  right: { readonly path: string; readonly id: string },
-): number {
-  return compareNames(left.path, right.path) || compareIds(left.id, right.id)
+/**
+ * A key whose byte order is the natural order of names, so SQLite can sort and page folders with
+ * an index: case- and accent-folded first, digits by significant length and value, then the
+ * folded and original name as tie-breakers. The hex encoding gives JS and SQLite the same order.
+ * Keep this independent of the OS ICU version so stored keys are reproducible.
+ */
+export function sortKey(name: string): string {
+  const folded = name.normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase("en")
+  let primary = ""
+  for (const token of folded.match(/\d+|\p{L}+|[^\d\p{L}]/gu) ?? []) {
+    if (/^\d/.test(token)) {
+      const digits = token.replace(/^0+(?=\d)/, "")
+      primary += String(digits.length).padStart(10, "0") + digits
+    } else if (/^\p{L}/u.test(token)) primary += token
+    else primary += `\u0002${token}`
+  }
+  // NUL cannot occur in an entry name, so it can terminate each sort level unambiguously.
+  return Buffer.from(
+    `${primary}\0${name.normalize("NFC").toLocaleLowerCase("en")}\0${name}`,
+  ).toString("hex")
 }
 
 const CursorSchema = Schema.Tuple([Schema.Literals([0, 1]), Schema.String, Schema.String])
 
+/** A position in a folder listing ordered by kind, then sort key, then id. */
 export interface Cursor {
   readonly rank: 0 | 1
-  readonly name: string
+  readonly sortKey: string
   readonly id: string
 }
 
+// Preserve the existing wire cursor so an in-flight page survives a deployment or backfill.
 export function encodeCursor(entry: Sortable): string {
-  return Buffer.from(JSON.stringify([kindRank(entry.kind), entry.name, entry.id]), "utf8").toString(
+  return Buffer.from(JSON.stringify([kindRank(entry.kind), entry.name, entry.id])).toString(
     "base64url",
   )
 }
+
+export const compareListingEntries = (
+  left: Sortable & { readonly sortKey: string | null },
+  right: Sortable & { readonly sortKey: string | null },
+) =>
+  kindRank(left.kind) - kindRank(right.kind) ||
+  compareIds(left.sortKey ?? sortKey(left.name), right.sortKey ?? sortKey(right.name)) ||
+  compareIds(left.id, right.id)
 
 export const decodeCursor = (cursor: string) =>
   Effect.try({
@@ -60,26 +85,5 @@ export const decodeCursor = (cursor: string) =>
         Effect.mapError(() => invalidInput("Invalid page cursor")),
       ),
     ),
-    Effect.map(([rank, name, id]): Cursor => ({ rank, name, id })),
+    Effect.map(([rank, name, id]): Cursor => ({ rank, sortKey: sortKey(name), id })),
   )
-
-export function isAfterCursor(entry: Sortable, cursor: Cursor): boolean {
-  return (
-    (kindRank(entry.kind) - cursor.rank ||
-      compareNames(entry.name, cursor.name) ||
-      compareIds(entry.id, cursor.id)) > 0
-  )
-}
-
-/** Sorts in memory and applies the existing `[rank, name, id]` keyset cursor. */
-export function pageEntries<A extends Sortable>(
-  entries: ReadonlyArray<A>,
-  limit: number,
-  cursor: Cursor | null,
-): { readonly page: ReadonlyArray<A>; readonly nextCursor: string | null } {
-  const sorted = [...entries].sort(compareEntries)
-  const remaining = cursor ? sorted.filter((entry) => isAfterCursor(entry, cursor)) : sorted
-  const page = remaining.slice(0, limit)
-  const last = page.at(-1)
-  return { page, nextCursor: remaining.length > limit && last ? encodeCursor(last) : null }
-}

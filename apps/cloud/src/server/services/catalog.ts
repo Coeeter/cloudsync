@@ -3,8 +3,8 @@ import { previewKindForMime, sanitizeRelativePath, uploadedPreviewKeys } from "@
 import { Database, type DatabaseFailure, type EntryRow, uploads } from "@cloudsync/db"
 import {
   Breadcrumb,
-  BulkResult,
   type BulkAction,
+  BulkResult,
   CloudSyncError,
   DirectoryListing,
   DownloadTicket,
@@ -16,20 +16,19 @@ import {
   SearchResult,
   UploadTicket,
 } from "@cloudsync/domain"
-import { Array as Arr, Context, Effect, Layer, Schema } from "effect"
-import { invalidInput, notFound } from "../errors"
 import { eq, sql } from "drizzle-orm"
+import { Array as Arr, Cache, Context, Effect, Layer, Schema } from "effect"
+import { invalidInput, notFound } from "../errors"
 import * as Store from "../persistence/catalog"
 import {
-  adoptCovers,
   type DirectorySummary,
   insertWhen,
   makeEntry,
-  normalize,
+  named,
   now,
   validName,
 } from "../persistence/catalog"
-import { type Cursor, decodeCursor, pageEntries, compareEntries } from "./ordering"
+import { type Cursor, compareListingEntries, decodeCursor } from "./ordering"
 import { Storage, type StorageError } from "./storage"
 
 type CatalogFailure = CloudSyncError | DatabaseFailure | StorageError
@@ -83,6 +82,7 @@ export interface CatalogShape {
     previews: PreviewManifest,
   ) => Effect.Effect<UploadTicket, CatalogFailure>
   readonly finalizeUpload: (uploadId: string) => Effect.Effect<Entry, CatalogFailure>
+  readonly makeBatchFinalizer: Effect.Effect<CatalogShape["finalizeUpload"]>
   readonly download: (id: string) => Effect.Effect<DownloadTicket, CatalogFailure>
 }
 
@@ -147,18 +147,14 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
             if (options.trashed ? !chain[0].deletedAt : chain.some((e) => e.deletedAt))
               return yield* notFound()
           }
-          const rows =
-            options.trashed && !parentId
-              ? yield* db.all<EntryRow>(
-                  sql`SELECT * FROM entries WHERE deletedAt IS NOT NULL AND trashRootId=id AND deleting=0`,
-                )
-              : yield* run(Store.children(parentId, options.trashed))
           const result = {
-            ...pageEntries(
-              rows,
-              Math.min(600, Math.max(1, Math.floor(options.limit ?? 120))),
-              cursor,
-            ),
+            ...(yield* run(
+              Store.listPage(parentId, {
+                trashed: options.trashed === true,
+                cursor,
+                limit: Math.min(600, Math.max(1, Math.floor(options.limit ?? 120))),
+              }),
+            )),
             chain,
           }
           const rendered = yield* entries(
@@ -215,7 +211,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
                   sql`SELECT * FROM entries WHERE trashRootId=id AND deletedAt IS NOT NULL AND deleting=0`,
                 )
               : yield* run(Store.children(parentId, trashed))
-          return [...rows].sort(compareEntries).map((e) => e.id)
+          return [...rows].sort(compareListingEntries).map((e) => e.id)
         })
       const createFolder: CatalogShape["createFolder"] = (parentId, name) =>
         run(Store.createDirectory(parentId, name)).pipe(Effect.flatMap(entry))
@@ -338,7 +334,9 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
             id,
           )
         })
-      const finalizeUpload: CatalogShape["finalizeUpload"] = (uploadId) =>
+      const ensureFolder = (parentId: string | null, name: string) =>
+        run(Store.ensureDirectory(parentId, name))
+      const finalizeUpload = (uploadId: string, resolveFolder = ensureFolder) =>
         Effect.gen(function* () {
           const [upload] = yield* db.select().from(uploads).where(eq(uploads.id, uploadId))
           if (!upload) return yield* notFound("Upload not found")
@@ -398,14 +396,15 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
             ? yield* run(Store.visible(upload.previewEntryId))
             : null
           let parentId = upload.parentId
+          const parts = sanitizeRelativePath(upload.relativePath)
           if (!source)
-            for (const part of sanitizeRelativePath(upload.relativePath).slice(0, -1))
-              parentId = (yield* run(Store.ensureDirectory(parentId, part))).id
+            for (const part of parts.slice(0, -1))
+              parentId = (yield* resolveFolder(parentId, part)).id
           const row =
             source ??
             makeEntry({
               parentId,
-              name: sanitizeRelativePath(upload.relativePath).at(-1) as string,
+              name: parts.at(-1) as string,
               kind: "file",
               objectKey: upload.objectKey,
               size: upload.size,
@@ -437,6 +436,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
           // Each statement after the first only takes effect if this call claimed the upload, so
           // a concurrent or repeated finalize of the same upload changes nothing.
           const claimed = sql`EXISTS(SELECT 1 FROM uploads WHERE id=${uploadId} AND entryId=${row.id})`
+          const covered = Store.coverStatements(yield* run(Store.coverChain([row.parentId])))
           const commit = (name: string) =>
             batch([
               sql`UPDATE uploads SET status='finalized',entryId=${row.id},updatedAt=${now()}
@@ -445,14 +445,14 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
                 ? sql`UPDATE entries SET thumbnailKey=${saved.thumbnailKey},previewKey=${saved.previewKey},
                     isAnimated=${saved.isAnimated},previewError=NULL,updatedAt=${saved.updatedAt}
                     WHERE id=${row.id} AND ${claimed}`
-                : insertWhen({ ...saved, name, normalizedName: normalize(name) }, claimed),
+                : insertWhen({ ...saved, ...named(name) }, claimed),
               ...(cleanup.length
                 ? [
                     sql`INSERT INTO cleanup(id,objectKeys,createdAt)
                       SELECT ${randomUUID()},${JSON.stringify(cleanup)},${now()} WHERE ${claimed}`,
                   ]
                 : []),
-              adoptCovers([row.id]),
+              ...covered,
             ]).pipe(Effect.as(name))
           const name = source
             ? yield* commit(source.name)
@@ -465,7 +465,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
           }
           if (settled?.entryId !== row.id)
             return yield* invalidInput("Upload expired; start it again")
-          return yield* entry({ ...saved, name, normalizedName: normalize(name) })
+          return yield* entry({ ...saved, ...named(name) })
         })
       const download: CatalogShape["download"] = (id) =>
         Effect.gen(function* () {
@@ -476,6 +476,15 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
         })
       const bulk: CatalogShape["bulk"] = (ids, action, parentId) =>
         run(Store.bulk(ids, action, parentId)).pipe(Effect.map((result) => BulkResult.make(result)))
+      const makeBatchFinalizer = Effect.gen(function* () {
+        const folders = yield* Cache.make({
+          capacity: 512,
+          lookup: ([parentId, name]: readonly [string | null, string]) =>
+            ensureFolder(parentId, name),
+        })
+        return (uploadId: string) =>
+          finalizeUpload(uploadId, (parentId, name) => Cache.get(folders, [parentId, name]))
+      })
       return Catalog.of({
         list,
         search,
@@ -492,6 +501,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
         beginUpload,
         beginPreview,
         finalizeUpload,
+        makeBatchFinalizer,
         download,
       })
     }),

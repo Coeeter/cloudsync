@@ -33,3 +33,11 @@ Until this is done, the `zip` and `worker` jobs fail on `main`, and that failure
 A deploy creates the `cloudsync` Worker on its workers.dev URL with an empty, migrated D1. No custom domain is attached, so sync.example.com keeps serving Dokploy. Browser uploads from workers.dev are blocked by the bucket CORS rule, which allows only https://sync.example.com. ZIP callbacks target `PUBLIC_URL`, the old host, until the domain moves. Pre-cutover checks are therefore limited to health, auth and read-only RPC.
 
 Remote cron stays empty. Maintenance purges trash older than 30 days and deletes S3 objects, so enable it only after cutover. Without it, expired ZIP leases, abandoned uploads and permanent deletes are not cleaned up.
+
+## Catalog indexing rollout
+
+Migration 0009 runs before the Worker deploy and adds sort keys and a name search index. The app can still list and search existing rows while they await backfill.
+
+1. Once the new Worker is live, record a D1 Time Travel bookmark. From `apps/cloud`, run `bun scripts/backfill-directory-stats.ts --remote sort-keys covers` with Wrangler authorized for the production database. The script fills missing keys and then recalculates active folder covers, deepest first. It uses small, resumable query batches and only writes derived metadata.
+2. Check a large folder across two pages, search for a known filename, and open a folder whose cover should change. Direct database imports that bypass the Worker need the same backfill.
+3. After verifying the Worker and when the previous release is no longer needed for rollback, remove the obsolete summary and revision tables from `apps/cloud` with `bunx wrangler d1 execute cloudsync-prod --remote --env prod --command="$(cat scripts/release/drop-unused-catalog-tables.sql)"`.

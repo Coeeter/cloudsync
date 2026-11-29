@@ -1,10 +1,10 @@
 import { CloudSyncError, CloudSyncRpcs, MAX_UPLOAD_BATCH } from "@cloudsync/domain"
 import { Effect, Schema } from "effect"
 import type { Headers } from "effect/http"
+import { invalidInput } from "./errors"
+import { Archives } from "./services/archives"
 import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
-import { Archives } from "./services/archives"
-import { invalidInput } from "./errors"
 
 function asRpcError<E>(effect: Effect.Effect<never, E>): Effect.Effect<never, CloudSyncError> {
   return effect.pipe(
@@ -104,9 +104,11 @@ export const rpcHandlers = Effect.gen(function* () {
     "upload.finalizeMany": ({ uploadIds }, options) =>
       protect(
         options.headers,
-        eachUpload(uploadIds, catalog.finalizeUpload).pipe(
-          Effect.map((results) => results.map((r) => ("value" in r ? { entry: r.value } : r))),
-        ),
+        Effect.gen(function* () {
+          const finalize = yield* catalog.makeBatchFinalizer
+          const results = yield* eachUpload(uploadIds, finalize)
+          return results.map((r) => ("value" in r ? { entry: r.value } : r))
+        }),
       ),
     "download.file": ({ id }, options) => protect(options.headers, catalog.download(id)),
     "download.archive": ({ ids }, options) => protect(options.headers, archives.create(ids)),

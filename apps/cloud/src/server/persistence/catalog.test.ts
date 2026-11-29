@@ -1,5 +1,5 @@
-import { afterEach, expect, it } from "bun:test"
 import { Database as Sqlite } from "bun:sqlite"
+import { afterEach, expect, it } from "bun:test"
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,11 +9,13 @@ import { sql } from "drizzle-orm"
 import { Effect, ManagedRuntime } from "effect"
 import {
   countStatement,
-  coverStatement,
+  coverStatementsFor,
   deepestFirst,
+  sortKeyStatement,
 } from "../../../scripts/backfill-directory-stats"
+import { compareEntries, decodeCursor } from "../services/ordering"
 import * as Store from "./catalog"
-import { adoptCovers, makeEntry, normalize } from "./catalog"
+import { makeEntry, named } from "./catalog"
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -43,9 +45,15 @@ function fixture(until?: string) {
   })
   const run = <A, E>(effect: Effect.Effect<A, E, Database>) => runtime.runPromise(effect)
   const add = (id: string, parentId: string | null, name: string, kind = "directory") => {
-    db.query(
-      "INSERT INTO entries(id,parentId,name,normalizedName,kind,createdAt,updatedAt) VALUES(?,?,?,?,?,'now','now')",
-    ).run(id, parentId, name, name.toLowerCase(), kind)
+    if (until) {
+      db.query(
+        "INSERT INTO entries(id,parentId,name,normalizedName,kind,createdAt,updatedAt) VALUES(?,?,?,?,?,'now','now')",
+      ).run(id, parentId, name, named(name).normalizedName, kind)
+    } else {
+      db.query(
+        "INSERT INTO entries(id,parentId,name,normalizedName,kind,sortKey,createdAt,updatedAt) VALUES(?,?,?,?,?,?,'now','now')",
+      ).run(id, parentId, name, named(name).normalizedName, kind, named(name).sortKey)
+    }
   }
   /** Uploads a file the way finalize does: insert under a free name and offer it as a cover. */
   const upload = (parentId: string | null, name: string, thumbnailKey: string | null) =>
@@ -59,13 +67,11 @@ function fixture(until?: string) {
           mimeType: "image/png",
           thumbnailKey,
         })
+        const covers = Store.coverStatements(yield* Store.coverChain([parentId]))
         const placed = yield* Store.withFreeName(parentId, name, file.id, (candidate) =>
-          batch([
-            drizzle
-              .insert(entries)
-              .values({ ...file, name: candidate, normalizedName: normalize(candidate) }),
-            adoptCovers([file.id]),
-          ]).pipe(Effect.as(candidate)),
+          batch([drizzle.insert(entries).values({ ...file, ...named(candidate) }), ...covers]).pipe(
+            Effect.as(candidate),
+          ),
         )
         return { ...file, name: placed }
       }),
@@ -156,34 +162,40 @@ it("lets one of two concurrent finalizes of an upload win and the other change n
   expect(files).toEqual([{ id: winner }])
 })
 
-// Checks the stored stats of every active folder against the catalog itself: the count matches a
-// live count, and the cover is set exactly when a thumbnail exists below, pointing at one of them.
 function checkStats(db: Sqlite) {
-  const folders = db
-    .query(
-      `SELECT d.id,s.childCount,s.coverId,
-         (SELECT COUNT(*) FROM entries e WHERE e.parentId=d.id AND e.deletedAt IS NULL AND e.deleting=0) AS live
-       FROM entries d JOIN directory_stats s ON s.id=d.id
-       WHERE d.kind='directory' AND d.deletedAt IS NULL AND d.deleting=0`,
-    )
-    .all() as { id: string; childCount: number; coverId: string | null; live: number }[]
-  const descendants = (id: string) =>
-    db
-      .query(
-        `WITH RECURSIVE tree(id) AS (SELECT id FROM entries WHERE parentId=? AND deletedAt IS NULL AND deleting=0
-         UNION SELECT e.id FROM entries e JOIN tree t ON e.parentId=t.id WHERE e.deletedAt IS NULL AND e.deleting=0)
-         SELECT e.id FROM tree t JOIN entries e ON e.id=t.id WHERE e.thumbnailKey IS NOT NULL`,
-      )
-      .all(id)
-      .map((row) => (row as { id: string }).id)
-  for (const folder of folders) {
-    expect({ id: folder.id, count: folder.childCount }).toEqual({
+  const rows = db
+    .query(`
+    SELECT e.id,e.parentId,e.name,e.kind,e.thumbnailKey,s.childCount,s.coverId
+    FROM entries e LEFT JOIN directory_stats s ON s.id=e.id
+    WHERE e.deletedAt IS NULL AND e.deleting=0
+  `)
+    .all() as (Pick<Store.EntryRow, "id" | "parentId" | "name" | "kind" | "thumbnailKey"> & {
+    childCount: number | null
+    coverId: string | null
+  })[]
+  const children = new Map<string | null, typeof rows>()
+  for (const row of rows) {
+    const siblings = children.get(row.parentId) ?? []
+    siblings.push(row)
+    children.set(row.parentId, siblings)
+  }
+  const cover = (folder: (typeof rows)[number]): string | null => {
+    if (folder.thumbnailKey) return folder.id
+    const direct = [...(children.get(folder.id) ?? [])].sort(compareEntries)
+    const photo = direct.find((child) => child.kind === "file" && child.thumbnailKey)
+    if (photo) return photo.id
+    for (const child of direct.filter((child) => child.kind === "directory")) {
+      const inherited = cover(child)
+      if (inherited) return inherited
+    }
+    return null
+  }
+  for (const folder of rows.filter((row) => row.kind === "directory")) {
+    expect({ id: folder.id, count: folder.childCount, cover: folder.coverId }).toEqual({
       id: folder.id,
-      count: folder.live,
+      count: children.get(folder.id)?.length ?? 0,
+      cover: cover(folder),
     })
-    const candidates = descendants(folder.id)
-    if (candidates.length) expect(candidates).toContain(folder.coverId as string)
-    else expect({ id: folder.id, cover: folder.coverId }).toEqual({ id: folder.id, cover: null })
   }
 }
 
@@ -194,6 +206,7 @@ const derived = new Set([
   "u",
   "src",
   "chain",
+  "next",
   "c",
   "paths",
   "p",
@@ -215,6 +228,7 @@ function fullScans(
       const scanned = /^SCAN (\S+)/.exec(detail)?.[1]
       if (
         !scanned ||
+        detail === "SCAN CONSTANT ROW" ||
         scanned.startsWith("(") ||
         derived.has(scanned) ||
         /VIRTUAL TABLE|USING .*INDEX|PRIMARY KEY/.test(detail)
@@ -273,7 +287,7 @@ it("keeps counts and covers exact through random catalog operations without full
                   const { batch } = yield* Database
                   yield* batch([
                     sql`UPDATE entries SET thumbnailKey='late' WHERE id=${plain.id}`,
-                    adoptCovers([plain.id]),
+                    ...Store.coverStatements(yield* Store.coverChain([plain.parentId])),
                   ])
                 }),
               )
@@ -326,6 +340,7 @@ it("backfills counts and covers for an existing catalog, including uploads durin
   db.run("UPDATE entries SET deletedAt='now',trashRootId='gone' WHERE id='gone'")
   db.run("UPDATE entries SET deletedAt='now',trashRootId='bin' WHERE id IN ('bin','binned')")
   db.exec(migration("0007_directory_stats.sql"))
+  db.exec(migration("0009_sort_keys.sql"))
   // An upload that lands after the migration but before the backfill must not be lost.
   const late = await upload("mid", "late.png", "t")
   const folders = db
@@ -334,10 +349,19 @@ it("backfills counts and covers for an existing catalog, including uploads durin
   const exec = ([statement, ...params]: readonly [string, ...(string | number | null)[]]) =>
     db.query(statement).run(...params)
   exec(countStatement(folders.map((folder) => folder.id)))
-  for (const level of deepestFirst(folders)) exec(coverStatement(level))
+  exec(
+    sortKeyStatement(
+      db.query("SELECT id,name FROM entries WHERE sortKey IS NULL").all() as {
+        id: string
+        name: string
+      }[],
+    ),
+  )
+  for (const level of deepestFirst(folders))
+    for (const statement of coverStatementsFor(level)) exec(statement)
   checkStats(db)
   expect(db.query("SELECT id,childCount,coverId FROM directory_stats ORDER BY id").all()).toEqual([
-    { id: "bin", childCount: 0, coverId: "binned" },
+    { id: "bin", childCount: 0, coverId: null },
     { id: "deep", childCount: 1, coverId: "photo" },
     { id: "empty", childCount: 0, coverId: null },
     { id: "mid", childCount: 2, coverId: late.id },
@@ -345,7 +369,7 @@ it("backfills counts and covers for an existing catalog, including uploads durin
   ])
 })
 
-it("touches only the chain above an upload and skips repair when the cover stays", async () => {
+it("picks the first natural-sort image and only updates its folder chain", async () => {
   const { run, db, add, upload, statements } = fixture()
   add("root", null, "Root")
   add("mid", "root", "Mid")
@@ -362,7 +386,7 @@ it("touches only the chain above an upload and skips repair when the cover stays
 
   statements.length = 0
   await run(Store.trash("bulk7"))
-  expect(statements.some((s) => s.sql.startsWith("UPDATE directory_stats"))).toBe(false)
+  expect(statements.filter((s) => s.sql.startsWith("UPDATE directory_stats"))).toHaveLength(3)
   expect(covers()).toEqual([
     { id: "leaf", coverId: first.id },
     { id: "mid", coverId: first.id },
@@ -371,7 +395,7 @@ it("touches only the chain above an upload and skips repair when the cover stays
 
   await run(Store.trash(first.id))
   const replacement = (covers()[0] as { coverId: string }).coverId
-  expect(replacement).toStartWith("bulk")
+  expect(replacement).toBe("bulk0")
   expect(covers()).toEqual([
     { id: "leaf", coverId: replacement },
     { id: "mid", coverId: replacement },
@@ -386,12 +410,7 @@ it("summarizes stored counts and covers, and counts trashed folders live", async
   add("a", "root", "a.png", "file")
   add("b", "root", "b.txt", "file")
   db.run("UPDATE entries SET thumbnailKey='thumb-a' WHERE id='a'")
-  await run(
-    Effect.gen(function* () {
-      const { batch } = yield* Database
-      yield* batch([adoptCovers(["a"])])
-    }),
-  )
+  await run(Store.refreshCovers(["root"]))
   const root = await run(Store.visible("root"))
   expect(await run(Store.summary(root))).toEqual({ count: 2, cover: "thumb-a" })
   await run(Store.trash("root"))
@@ -402,5 +421,54 @@ it("summarizes stored counts and covers, and counts trashed folders live", async
   expect(await run(Store.summary(await run(Store.visible("root"))))).toEqual({
     count: 2,
     cover: "thumb-a",
+  })
+})
+
+it("pages mixed legacy and keyed rows in the same natural order after backfill", async () => {
+  const { add, db, run } = fixture()
+  add("root", null, "Root")
+  add("nested", "root", "Folder 10")
+  add("two", "root", "photo2.jpg", "file")
+  add("ten", "root", "photo10.jpg", "file")
+  db.run("UPDATE entries SET sortKey=NULL WHERE id='two'")
+  const options = { trashed: false, cursor: null, limit: 2 }
+  const first = await run(Store.listPage("root", options))
+  expect(first.page.map((row) => row.id)).toEqual(["nested", "two"])
+  const [statement, ...params] = sortKeyStatement([{ id: "two", name: "photo2.jpg" }])
+  db.query(statement).run(...params)
+  if (!first.nextCursor) throw new Error("Expected a next page")
+  const cursor = await run(decodeCursor(first.nextCursor))
+  const second = await run(Store.listPage("root", { ...options, cursor }))
+  expect(second.page.map((row) => row.id)).toEqual(["ten"])
+  expect(second.nextCursor).toBeNull()
+})
+
+it("keeps indexed substring search in sync through renames, moves, and trash", async () => {
+  const { run, add } = fixture()
+  add("album", null, "Album")
+  add("other", null, "Other")
+  add("photo", "album", 'Été "2020".jpg', "file")
+  expect(await run(Store.paths('été "2020"'))).toEqual([
+    { id: "photo", path: 'Album/Été "2020".jpg' },
+  ])
+  await run(Store.relocate("photo", "New Summer.jpg", "other"))
+  expect(await run(Store.paths("été"))).toEqual([])
+  expect(await run(Store.paths("summer"))).toEqual([{ id: "photo", path: "Other/New Summer.jpg" }])
+  await run(Store.trash("other"))
+  expect(await run(Store.paths("summer"))).toEqual([])
+  await run(Store.restore("other"))
+  expect((await run(Store.paths("summer"))).map(({ id }) => id)).toEqual(["photo"])
+})
+
+it("keeps a concurrent rename's new key when the backfill sees an older name", async () => {
+  const { run, add, db } = fixture()
+  add("photo", null, "Photo 10.jpg", "file")
+  db.run("UPDATE entries SET sortKey=NULL WHERE id='photo'")
+  const [statement, ...params] = sortKeyStatement([{ id: "photo", name: "Photo 10.jpg" }])
+  await run(Store.relocate("photo", "Photo 2.jpg"))
+  db.query(statement).run(...params)
+  expect(db.query("SELECT name,sortKey FROM entries WHERE id='photo'").get()).toEqual({
+    name: "Photo 2.jpg",
+    sortKey: named("Photo 2.jpg").sortKey,
   })
 })
