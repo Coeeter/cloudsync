@@ -1,9 +1,9 @@
 import { Readable } from "node:stream"
-import { AwsClient } from "aws4fetch"
 import {
   getSignedUrl as getCloudFrontSignedUrl,
   getSignedCookies,
 } from "@aws-sdk/cloudfront-signer"
+import { AwsClient } from "aws4fetch"
 import { Context, Effect, Layer, Redacted, Schema } from "effect"
 import { CloudConfig } from "../config"
 
@@ -162,17 +162,33 @@ export class Storage extends Context.Service<Storage, StorageShape>()("@cloudsyn
         return new Date(Math.ceil((Date.now() + window) / window) * window)
       }
 
+      const viewUrls = new Map<string, string>()
+      let viewUrlsExpiry = 0
       const viewUrl: StorageShape["viewUrl"] = Effect.fn("Storage.viewUrl")((objectKey) =>
         Effect.try({
-          try: () =>
-            signing._tag === "Signed"
-              ? getCloudFrontSignedUrl({
-                  url: publicObjectUrl(objectKey),
-                  keyPairId: signing.keyPairId,
-                  privateKey: Redacted.value(signing.privateKeyPem),
-                  dateLessThan: viewExpiry().toISOString(),
-                })
-              : publicObjectUrl(objectKey),
+          try: () => {
+            const url = publicObjectUrl(objectKey)
+            if (signing._tag !== "Signed") return url
+            const expiresAt = viewExpiry()
+            if (expiresAt.getTime() !== viewUrlsExpiry) {
+              viewUrls.clear()
+              viewUrlsExpiry = expiresAt.getTime()
+            }
+            const cached = viewUrls.get(objectKey)
+            if (cached) return cached
+            const signed = getCloudFrontSignedUrl({
+              url,
+              keyPairId: signing.keyPairId,
+              privateKey: Redacted.value(signing.privateKeyPem),
+              dateLessThan: expiresAt.toISOString(),
+            })
+            if (viewUrls.size >= 4096) {
+              const oldest = viewUrls.keys().next()
+              if (!oldest.done) viewUrls.delete(oldest.value)
+            }
+            viewUrls.set(objectKey, signed)
+            return signed
+          },
           catch: () =>
             new StorageError({
               operation: "viewUrl",
