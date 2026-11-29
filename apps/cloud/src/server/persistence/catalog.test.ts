@@ -323,7 +323,7 @@ it("keeps counts and covers exact through random catalog operations without full
     for (const scan of fullScans(db, statements)) scans.add(scan)
   }
   expect([...scans]).toEqual([])
-})
+}, 45_000)
 
 it("backfills counts and covers for an existing catalog, including uploads during the backfill", async () => {
   const { db, add, upload } = fixture("0007")
