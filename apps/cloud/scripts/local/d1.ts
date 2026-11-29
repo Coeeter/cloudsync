@@ -15,10 +15,13 @@ export async function localSql<A = Record<string, unknown>>(
   )
   const result = (await response.json()) as {
     success: boolean
+    errors?: { message: string }[]
     result?: { success: boolean; results: { columns: string[]; rows: unknown[][] } }[]
   }
   if (!response.ok || !result.success || !result.result?.[0]?.success)
-    throw new Error("Local D1 query failed")
+    throw new Error(
+      result.errors?.[0]?.message ?? `Local D1 query failed (HTTP ${response.status})`,
+    )
   const table = result.result[0].results
   return table.rows.map(
     (row) => Object.fromEntries(table.columns.map((name, i) => [name, row[i]])) as A,

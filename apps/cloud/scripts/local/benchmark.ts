@@ -1,4 +1,45 @@
+import { sortKey } from "../../src/server/services/ordering"
 import { localSql } from "./d1"
+
+if (process.argv.includes("--million")) {
+  const date = new Date().toISOString()
+  const folder =
+    "INSERT OR IGNORE INTO entries(id,parentId,name,normalizedName,kind,sortKey,createdAt,updatedAt) VALUES(?,?,?,?,'directory',?,?,?)"
+  await localSql(folder.replace("VALUES(?,?,", "VALUES(?,NULL,"), [
+    "benchmark-scale",
+    "Benchmark scale",
+    "benchmark scale",
+    sortKey("Benchmark scale"),
+    date,
+    date,
+  ])
+  for (let i = 0; i <= 90; i++) {
+    const name = `Folder ${i}`
+    await localSql(folder, [
+      `benchmark-scale-${i}`,
+      "benchmark-scale",
+      name,
+      name.toLowerCase(),
+      sortKey(name),
+      date,
+      date,
+    ])
+  }
+  for (let start = 1; start <= 1_000_000; start += 10_000)
+    await localSql(
+      `WITH RECURSIVE n(i) AS (SELECT CAST(? AS INTEGER) UNION ALL SELECT i+1 FROM n WHERE i<CAST(? AS INTEGER))
+       INSERT OR IGNORE INTO entries(id,parentId,name,normalizedName,kind,sortKey,thumbnailKey,createdAt,updatedAt)
+       SELECT 'benchmark-scale-file-'||i,
+         'benchmark-scale-'||(CASE WHEN i<=100000 THEN 0 ELSE (i-100001)/10000+1 END),
+         'Frame'||i,'frame'||i,'file',
+         lower(hex('frame'||printf('%010d',length(i))||i||char(0)||'frame'||i||char(0)||'Frame'||i)),
+         CASE WHEN i%5000=0 THEN 'benchmark-thumbnail-'||i END,?,?
+       FROM n`,
+      [String(start), String(start + 9999), date, date],
+    )
+  console.log("Seeded 1,000,000 synthetic files (100,000 siblings in Folder 0)")
+  process.exit(0)
+}
 const date = new Date().toISOString()
 await localSql(
   "INSERT OR IGNORE INTO entries(id,name,normalizedName,kind,createdAt,updatedAt) VALUES('benchmark-root','Benchmark','benchmark','directory',?,?)",
