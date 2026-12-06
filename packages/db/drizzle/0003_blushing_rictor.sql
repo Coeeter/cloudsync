@@ -1,1 +1,0 @@
-ALTER TABLE "uploads" ADD COLUMN "preview_manifest" jsonb;

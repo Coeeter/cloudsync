@@ -49,6 +49,12 @@ export class DirectoryListing extends Schema.Class<DirectoryListing>("DirectoryL
   nextCursor: Schema.NullOr(Schema.String),
 }) {}
 
+export class ResolvedPath extends Schema.Class<ResolvedPath>("ResolvedPath")({
+  folderId: Schema.NullOr(Schema.String),
+  folderPath: Schema.String,
+  file: Schema.NullOr(Entry),
+}) {}
+
 export class Session extends Schema.Class<Session>("Session")({
   email: Schema.String,
   expiresAt: Schema.String,
@@ -161,6 +167,13 @@ export const CloudSyncRpcs = RpcGroup.make(
       trashed: Schema.optional(Schema.Boolean),
     },
     success: DirectoryListing,
+    error: CloudSyncError,
+  }),
+  Rpc.make("catalog.resolvePath", {
+    payload: {
+      path: Schema.String,
+    },
+    success: ResolvedPath,
     error: CloudSyncError,
   }),
   Rpc.make("catalog.search", {

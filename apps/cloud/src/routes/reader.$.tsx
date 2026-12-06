@@ -3,25 +3,29 @@ import { createFileRoute, redirect } from "@tanstack/react-router"
 import { AsyncResult } from "effect/reactivity"
 import { ArrowLeft } from "lucide-react"
 import { useEffect, useState } from "react"
-import { CheckingScreen, FolderLink, imageSource } from "../client/components"
-import { loadReader, readerAtom } from "../client/state"
+import { CheckingScreen, imageSource, PathLink } from "../client/components"
+import { normalizePath } from "../client/paths"
+import { loadReaderByPath, readerAtom } from "../client/state"
 import { useAtomValue } from "../client/use-atom"
 
-export const Route = createFileRoute("/reader/$folderId")({
+export const Route = createFileRoute("/reader/$")({
   // The catalog is only reachable with the browser's session cookie.
   ssr: false,
   loader: async ({ params }) => {
-    const reader = await loadReader(params.folderId)
-    if (!reader || reader.images.length === 0) {
-      throw redirect({ to: "/", search: { folder: params.folderId, recycle: undefined } })
+    const path = normalizePath(params._splat)
+    if (!path) throw redirect({ to: "/" })
+    const loaded = await loadReaderByPath(path)
+    if (!loaded || loaded.reader.images.length === 0) {
+      throw redirect({ to: "/files/$", params: { _splat: path } })
     }
+    return { folderId: loaded.folderId, folderPath: loaded.folderPath }
   },
   pendingComponent: CheckingScreen,
   component: ReaderPage,
 })
 
 function ReaderPage() {
-  const { folderId } = Route.useParams()
+  const { folderId, folderPath } = Route.useLoaderData()
   const reader = AsyncResult.getOrElse(useAtomValue(readerAtom(folderId)), () => null)
   if (!reader) return <CheckingScreen />
   const { directory, images } = reader
@@ -30,12 +34,12 @@ function ReaderPage() {
     <main className="min-h-screen pb-16">
       <ReaderKeyboard />
       <header className="mx-auto max-w-6xl px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-4 sm:px-6 sm:pb-8">
-        <FolderLink
-          folder={folderId}
+        <PathLink
+          path={folderPath}
           className="mb-3 inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
         >
           <ArrowLeft size={14} /> Back to folder
-        </FolderLink>
+        </PathLink>
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
           {directory?.name ?? "Reader"}
         </h1>
@@ -50,12 +54,12 @@ function ReaderPage() {
         ))}
       </div>
       <div className="mx-auto mt-10 max-w-3xl px-4 text-center">
-        <FolderLink
-          folder={folderId}
+        <PathLink
+          path={folderPath}
           className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
         >
           <ArrowLeft size={14} /> Back to {directory?.name ?? "folder"}
-        </FolderLink>
+        </PathLink>
       </div>
     </main>
   )
@@ -64,7 +68,7 @@ function ReaderPage() {
 /** Matches the worker's preview resize bound. */
 const previewLongEdge = 2200
 
-function ReaderImage({ entry, index }: { entry: Entry; index: number }) {
+function ReaderImage({ entry, index }: { readonly entry: Entry; readonly index: number }) {
   const [src, setSrc] = useState(() => imageSource(entry))
   const [loaded, setLoaded] = useState(false)
 

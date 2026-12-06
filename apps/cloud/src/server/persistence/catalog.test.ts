@@ -472,3 +472,28 @@ it("keeps a concurrent rename's new key when the backfill sees an older name", a
     sortKey: named("Photo 2.jpg").sortKey,
   })
 })
+
+it("resolves active folder and file paths case-insensitively and rejects missing or trashed paths", async () => {
+  const { run, add } = fixture()
+  add("photos", null, "Photos")
+  add("summer", "photos", "Été 2026")
+  add("pic", "summer", "Beach #1.jpg", "file")
+
+  expect(await run(Store.resolvePath([]))).toEqual({ target: null, chain: [] })
+
+  const folder = await run(Store.resolvePath(["photos", "été 2026"]))
+  expect(folder.target?.id).toBe("summer")
+  expect(folder.chain.map((r) => r.name)).toEqual(["Photos", "Été 2026"])
+
+  const file = await run(Store.resolvePath(["Photos", "Été 2026", "beach #1.jpg"]))
+  expect(file.target?.id).toBe("pic")
+  expect(file.chain.map((r) => r.name)).toEqual(["Photos", "Été 2026", "Beach #1.jpg"])
+
+  // Rejects treating a file as an intermediate folder, missing paths, and trashed entries.
+  await expect(
+    run(Store.resolvePath(["Photos", "Été 2026", "Beach #1.jpg", "child"])),
+  ).rejects.toThrow()
+  await expect(run(Store.resolvePath(["Photos", "Missing"]))).rejects.toThrow()
+  await run(Store.trash("summer"))
+  await expect(run(Store.resolvePath(["Photos", "Été 2026"]))).rejects.toThrow()
+})

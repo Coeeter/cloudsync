@@ -1,25 +1,27 @@
 import {
-  CloudSyncError,
   type ArchiveDownload,
-  type BulkAction,
   type Breadcrumb,
+  type BulkAction,
+  CloudSyncError,
   type DirectoryListing,
   type Entry,
+  ResolvedPath,
   type Session,
 } from "@cloudsync/domain"
 import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema, Stream } from "effect"
 import { AsyncResult, Atom, AtomRegistry, Reactivity } from "effect/reactivity"
 import {
   type ArchiveBootstrap,
-  type BootstrapListing,
+  type BootstrapResult,
   type Layout,
   readLayout,
 } from "../shared/archive-bootstrap"
+import { breadcrumbPath, joinPath, normalizePath, pathLookupKey } from "./paths"
 import { CloudSync, refreshViewerCookies } from "./rpc"
 import {
-  retryBrowserPreview,
   collectDroppedFiles,
   type DroppedFile,
+  retryBrowserPreview,
   uploadBrowserFile,
 } from "./upload"
 
@@ -31,9 +33,54 @@ const folderKey = (id: string | null) => `folder:${id ?? ""}`
 const allFolders = "folders"
 const trashKey = "trash"
 const searchKey = "search"
+const pathKey = "paths"
+
 // Breadcrumb ids of each listed folder. Folder cards show their child count and cover, so a change
 // inside a folder also refreshes the listings of the folders above it.
 const ancestry = new Map<string, ReadonlyArray<string | null>>()
+
+// Fast client-side lookup from canonical normalized path -> ResolvedPath so navigating into
+// visible folders or opening visible files needs zero extra resolvePath round-trips.
+const knownPaths = new Map<string, ResolvedPath>()
+
+const rememberListingPaths = (listing: DirectoryListing) => {
+  const folderPath = breadcrumbPath(listing.breadcrumbs, listing.breadcrumbs.length - 1)
+  // Remember every ancestor folder in breadcrumbs.
+  for (let i = 1; i < listing.breadcrumbs.length; i += 1) {
+    const crumb = listing.breadcrumbs[i]
+    if (!crumb) continue
+    const crumbPath = breadcrumbPath(listing.breadcrumbs, i)
+    knownPaths.set(
+      pathLookupKey(crumbPath),
+      ResolvedPath.make({ folderId: crumb.id, folderPath: crumbPath, file: null }),
+    )
+  }
+  // Remember every direct entry in the listing.
+  const folderId = listing.directory?.id ?? listing.breadcrumbs.at(-1)?.id ?? null
+  for (const entry of listing.entries) {
+    const itemPath = joinPath(folderPath, entry.name)
+    if (entry.kind === "directory") {
+      knownPaths.set(
+        pathLookupKey(itemPath),
+        ResolvedPath.make({ folderId: entry.id, folderPath: itemPath, file: null }),
+      )
+    } else {
+      knownPaths.set(
+        pathLookupKey(itemPath),
+        ResolvedPath.make({ folderId, folderPath, file: entry }),
+      )
+    }
+  }
+}
+
+export const clearKnownPaths = () => {
+  knownPaths.clear()
+}
+
+export const rememberResolvedPath = (path: string, resolved: ResolvedPath) => {
+  knownPaths.set(pathLookupKey(path), resolved)
+}
+
 const touched = (folders: ReadonlyArray<string | null>, ...extra: ReadonlyArray<string>) => {
   const keys = new Set([searchKey, ...extra])
   for (const id of folders) {
@@ -64,15 +111,23 @@ export const applyPending = (
         if (change.hidden) return []
         return [change.name ? ({ ...entry, name: change.name } as Entry) : entry]
       })
+
 /** The server's largest page; refreshes re-fetch at most this many entries in one request. */
 const maxPageSize = 600
 
 // UI state is written by route loaders before components subscribe, and unsubscribed atoms reset.
 const state = <A>(initial: A) => Atom.keepAlive(Atom.make<A>(initial))
 
-const archiveBootstrapAtom = state<ArchiveBootstrap | { readonly session: Session } | undefined>(
-  undefined,
-)
+interface BootstrapState {
+  readonly session: Session | null
+  readonly path?: string
+  readonly folderId?: string | null
+  readonly result?: BootstrapResult
+  listingConsumed?: boolean
+  pathConsumed?: boolean
+}
+
+const archiveBootstrapAtom = state<BootstrapState | undefined>(undefined)
 
 export const layoutAtom = state<Layout>(
   readLayout(typeof document === "undefined" ? null : document.cookie),
@@ -83,8 +138,36 @@ export const setLayout = (layout: Layout) => {
   document.cookie = `cloudsync-layout=${layout}; path=/; max-age=31536000; samesite=lax; secure`
 }
 
-export const seedArchive = (target: AtomRegistry.AtomRegistry, bootstrap: ArchiveBootstrap) =>
-  target.set(archiveBootstrapAtom, bootstrap)
+export const seedArchive = (target: AtomRegistry.AtomRegistry, bootstrap: ArchiveBootstrap) => {
+  if (bootstrap.session === null) {
+    target.set(archiveBootstrapAtom, { session: null })
+    return
+  }
+  const normalized = normalizePath(bootstrap.path)
+  if (!Schema.is(CloudSyncError)(bootstrap.result)) {
+    rememberListingPaths(bootstrap.result.listing)
+    rememberResolvedPath(
+      normalized,
+      ResolvedPath.make({
+        folderId: bootstrap.result.folderId,
+        folderPath: bootstrap.result.folderPath,
+        file: bootstrap.result.activeFile,
+      }),
+    )
+    target.set(archiveBootstrapAtom, {
+      session: bootstrap.session,
+      path: normalized,
+      folderId: bootstrap.result.folderId,
+      result: bootstrap.result,
+    })
+  } else {
+    target.set(archiveBootstrapAtom, {
+      session: bootstrap.session,
+      path: normalized,
+      result: bootstrap.result,
+    })
+  }
+}
 
 export interface UploadProgress {
   readonly done: number
@@ -98,7 +181,6 @@ export const archiveDownloadsAtom = state<ReadonlyArray<ArchiveDownload>>([])
 export const dragActiveAtom = state(false)
 export const searchQueryAtom = state("")
 export const debouncedSearchQueryAtom = Atom.debounce(searchQueryAtom, "180 millis")
-export const activeEntryIdAtom = state<string | null>(null)
 export const moveSourceAtom = state<Entry | null>(null)
 export const moveFolderIdAtom = state<string | null>(null)
 export const newFolderOpenAtom = state(false)
@@ -142,26 +224,54 @@ const loadedCount = (previous: Option.Option<Atom.PullResult<DirectoryListing, u
     Option.getOrUndefined,
   )
 
+/** Resolves a logical path (e.g. "Photos/2026" or "Photos/2026/a.jpg") to its folderId and optional file. */
+export const resolvedPathAtom = Atom.family((rawPath: string) => {
+  const path = normalizePath(rawPath)
+  const key = pathLookupKey(path)
+  return CloudSync.runtime
+    .atom((get) => {
+      if (!path)
+        return Effect.succeed(ResolvedPath.make({ folderId: null, folderPath: "", file: null }))
+      const bootstrap = get.once(archiveBootstrapAtom)
+      if (bootstrap?.result && !bootstrap.pathConsumed && bootstrap.path === path) {
+        bootstrap.pathConsumed = true
+        if (Schema.is(CloudSyncError)(bootstrap.result)) return Effect.fail(bootstrap.result)
+        return Effect.succeed(
+          ResolvedPath.make({
+            folderId: bootstrap.result.folderId,
+            folderPath: bootstrap.result.folderPath,
+            file: bootstrap.result.activeFile,
+          }),
+        )
+      }
+      const cached = knownPaths.get(key)
+      if (cached) return Effect.succeed(cached)
+      return CloudSync.use((client) => client("catalog.resolvePath", { path })).pipe(
+        Effect.tap((resolved) => Effect.sync(() => rememberResolvedPath(path, resolved))),
+      )
+    })
+    .pipe(Atom.withReactivity([pathKey]), Atom.setIdleTTL("2 minutes"))
+})
+
 const listingPages = (
   parentId: string | null,
   firstPageSize: number | undefined,
   pageSize?: number,
-  initialListing?: BootstrapListing,
+  initialListing?: DirectoryListing,
 ) =>
   Stream.paginate({ cursor: undefined as string | undefined, limit: firstPageSize }, (page) =>
     (!page.cursor && initialListing
-      ? Schema.is(CloudSyncError)(initialListing)
-        ? Effect.fail(initialListing)
-        : Effect.succeed(initialListing)
+      ? Effect.succeed(initialListing)
       : CloudSync.use((client) => client("catalog.list", { parentId, ...page }))
     ).pipe(
       Effect.tap((listing) =>
-        Effect.sync(() =>
+        Effect.sync(() => {
           ancestry.set(
             parentId ?? "",
             listing.breadcrumbs.flatMap((crumb) => (crumb.id === parentId ? [] : [crumb.id])),
-          ),
-        ),
+          )
+          rememberListingPaths(listing)
+        }),
       ),
       Effect.map(
         (listing) =>
@@ -182,10 +292,15 @@ export const folderAtom = Atom.family((parentId: string | null) =>
   CloudSync.runtime
     .pull((get) => {
       const bootstrap = get.once(archiveBootstrapAtom)
-      if (bootstrap && "folderId" in bootstrap && bootstrap.folderId === parentId) {
+      if (
+        bootstrap?.result &&
+        !bootstrap.listingConsumed &&
+        !Schema.is(CloudSyncError)(bootstrap.result) &&
+        bootstrap.folderId === parentId
+      ) {
         // The stream owns the listing from here. A refresh must start with a fresh RPC.
-        get.registry.set(archiveBootstrapAtom, { session: bootstrap.session })
-        return listingPages(parentId, undefined, undefined, bootstrap.listing)
+        bootstrap.listingConsumed = true
+        return listingPages(parentId, undefined, undefined, bootstrap.result.listing)
       }
       return listingPages(parentId, loadedCount(get.self()))
     })
@@ -219,16 +334,27 @@ export const readerAtom = Atom.family((folderId: string) =>
     .pipe(Atom.withReactivity(listingKeys(folderId)), Atom.setIdleTTL("10 minutes")),
 )
 
-/** Reader route loader: null when signed out or the folder cannot be read. */
-export const loadReader = (folderId: string) =>
+/** Reader route loader: resolves path and loads all images in that folder. */
+export const loadReaderByPath = (rawPath: string) =>
   Effect.runPromise(
     Effect.gen(function* () {
+      const path = normalizePath(rawPath)
+      if (!path) return null
       const session = yield* AtomRegistry.getResult(registry, sessionAtom, {
         suspendOnWaiting: true,
       }).pipe(Effect.option)
       if (Option.isNone(session)) return null
-      yield* revalidate(readerAtom(folderId))
-      return Option.getOrNull(AsyncResult.value(registry.get(readerAtom(folderId))))
+      const resolved = yield* AtomRegistry.getResult(registry, resolvedPathAtom(path), {
+        suspendOnWaiting: true,
+      }).pipe(Effect.option)
+      if (Option.isNone(resolved) || !resolved.value.folderId || resolved.value.file) return null
+      yield* revalidate(readerAtom(resolved.value.folderId))
+      const reader = Option.getOrNull(
+        AsyncResult.value(registry.get(readerAtom(resolved.value.folderId))),
+      )
+      return reader
+        ? { folderId: resolved.value.folderId, folderPath: resolved.value.folderPath, reader }
+        : null
     }),
   )
 
@@ -342,15 +468,34 @@ export const recycleViewAtom = Atom.family((parentId: string | null) =>
   ),
 )
 
-/** Route loader: resolves once the destination can render, so scroll restoration has content. */
-export const visit = (folder: string | null, recycle: boolean) => {
-  const listing = !recycle
-    ? revalidate(folderAtom(folder))
-    : folder === null
-      ? revalidate(recycleBinAtom)
-      : revalidate(trashedFolderAtom(folder))
-  // Each catalog RPC authenticates independently. Start it now and retain its result in the
-  // same folder atom the page will subscribe to after the session check finishes.
+/** Route loader for active paths ("", "Photos/2026", "Photos/2026/a.jpg"). */
+export const visitPath = (rawPath: string) => {
+  const path = normalizePath(rawPath)
+  const resolveAndList = Effect.gen(function* () {
+    const resolved = yield* AtomRegistry.getResult(registry, resolvedPathAtom(path), {
+      suspendOnWaiting: true,
+    }).pipe(Effect.option)
+    if (Option.isSome(resolved)) {
+      yield* revalidate(folderAtom(resolved.value.folderId))
+    }
+  })
+  return Effect.runPromise(
+    Effect.all(
+      [
+        AtomRegistry.getResult(registry, sessionAtom, { suspendOnWaiting: true }).pipe(
+          Effect.option,
+        ),
+        resolveAndList,
+      ],
+      { concurrency: "unbounded", discard: true },
+    ),
+  )
+}
+
+/** Route loader for recycle bin views (root or inside a trashed folder by ID). */
+export const visitTrash = (folderId: string | null) => {
+  const listing =
+    folderId === null ? revalidate(recycleBinAtom) : revalidate(trashedFolderAtom(folderId))
   return Effect.runPromise(
     Effect.all(
       [
@@ -381,6 +526,7 @@ const revalidate = <A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
 interface Touched {
   readonly folders: ReadonlyArray<string | null>
   readonly trash?: boolean
+  readonly paths?: boolean
   /** The change spans folders the client cannot name, such as a selection from search results. */
   readonly everywhere?: boolean
 }
@@ -432,10 +578,12 @@ const catalogFn = <Arg, A, E>(
       Effect.andThen(CloudSync.use((client) => run(arg, client))),
       Effect.tap((result) => {
         const scope = touches(arg, result)
+        if (scope.paths) clearKnownPaths()
         return Reactivity.invalidate(
           touched(
             scope.folders,
             ...(scope.trash ? [trashKey] : []),
+            ...(scope.paths ? [pathKey] : []),
             ...(scope.everywhere ? [allFolders] : []),
           ),
         ).pipe(Effect.andThen(settle(scope)))
@@ -459,23 +607,26 @@ export const createFolderAtom = catalogFn(
 export const renameAtom = catalogFn(
   (input: { entry: Entry; name: string }, client) =>
     client("catalog.rename", { id: input.entry.id, name: input.name }),
-  ({ entry }) => ({ folders: [entry.parentId, ...andSelf(entry)] }),
+  ({ entry }) => ({ folders: [entry.parentId, ...andSelf(entry)], paths: true }),
   ({ entry, name }) => [[entry.id, { name }]],
 )
 export const moveAtom = catalogFn(
   (input: { entry: Entry; parentId: string | null }, client) =>
     client("catalog.move", { id: input.entry.id, parentId: input.parentId }),
-  ({ entry, parentId }) => ({ folders: [entry.parentId, parentId, ...andSelf(entry)] }),
+  ({ entry, parentId }) => ({
+    folders: [entry.parentId, parentId, ...andSelf(entry)],
+    paths: true,
+  }),
   ({ entry, parentId }) => (entry.parentId === parentId ? [] : hide([entry.id])),
 )
 export const trashAtom = catalogFn(
   (entry: Entry, client) => client("catalog.trash", { id: entry.id }),
-  (entry) => ({ folders: [entry.parentId], trash: true }),
+  (entry) => ({ folders: [entry.parentId], trash: true, paths: true }),
   (entry) => hide([entry.id]),
 )
 export const restoreAtom = catalogFn(
   (entry: Entry, client) => client("catalog.restore", { id: entry.id }),
-  (_, restored) => ({ folders: [restored.parentId], trash: true }),
+  (_, restored) => ({ folders: [restored.parentId], trash: true, paths: true }),
   (entry) => hide([entry.id]),
 )
 export const deletePermanentlyAtom = catalogFn(
@@ -516,6 +667,7 @@ export const bulkAtom = catalogFn(
   ({ action, parentId, from }) => ({
     folders: action === "move" ? [from ?? null, parentId ?? null] : [from ?? null],
     trash: action !== "move",
+    paths: true,
     everywhere: from === undefined || action === "restore",
   }),
   ({ ids, action, parentId, from }) =>
@@ -640,7 +792,7 @@ export function mutate<Arg, A, E>(
   })
 }
 
-function describe(cause: Cause.Cause<unknown>): string {
+export function describe(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause)
   return Predicate.hasProperty(error, "message") &&
     Predicate.isString(error.message) &&

@@ -4,6 +4,7 @@ node_modules/
 dist/
 out/
 .output/
+.tanstack/
 routeTree.gen.ts
 *.log
 .env

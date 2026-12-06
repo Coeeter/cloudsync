@@ -144,6 +144,39 @@ export const directory = (id: string | null) =>
       return yield* notFound("Destination folder not found")
   })
 
+/**
+ * Resolves a logical path (array of raw name segments) to an active folder or file in one
+ * recursive query along the unique active-name index, returning the full chain from root.
+ */
+export const resolvePath = (segments: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    if (segments.length === 0) return { target: null as EntryRow | null, chain: [] as EntryRow[] }
+    const norms: string[] = []
+    for (const segment of segments) {
+      norms.push(normalize(yield* checkedName(segment)))
+    }
+    const { db } = yield* Database
+    const rows = yield* db.all<EntryRow>(sql`WITH RECURSIVE
+      seg(idx, norm) AS (SELECT CAST(key AS INTEGER), value FROM json_each(${JSON.stringify(norms)})),
+      walk(idx, id, kind) AS (
+        SELECT 0, e.id, e.kind
+        FROM entries e JOIN seg s ON s.idx = 0
+        WHERE coalesce(e.parentId, '') = '' AND e.normalizedName = s.norm
+          AND e.deletedAt IS NULL AND e.deleting = 0
+        UNION ALL
+        SELECT s.idx, e.id, e.kind
+        FROM walk w
+        JOIN seg s ON s.idx = w.idx + 1
+        JOIN entries e ON coalesce(e.parentId, '') = w.id AND e.normalizedName = s.norm
+        WHERE w.kind = 'directory' AND e.deletedAt IS NULL AND e.deleting = 0
+      )
+      SELECT e.* FROM entries e
+      JOIN walk w ON e.id = w.id
+      ORDER BY w.idx ASC`)
+    if (rows.length !== segments.length) return yield* notFound("Path not found")
+    return { target: rows.at(-1) ?? null, chain: rows }
+  })
+
 export const children = (id: string | null, trashed = false) =>
   Effect.gen(function* () {
     const { db } = yield* Database

@@ -3,7 +3,7 @@ import { getRequest, getResponseHeaders } from "@tanstack/react-start/server"
 import { Cause, Effect, Result, Schema } from "effect"
 import { Cookies, Headers, HttpServerResponse } from "effect/http"
 import {
-  BootstrapListing,
+  BootstrapResult,
   type DeferredArchiveBootstrap,
   readLayout,
 } from "../shared/archive-bootstrap"
@@ -12,11 +12,9 @@ import { Auth } from "./services/auth"
 import { Catalog } from "./services/catalog"
 import { withViewerCookies } from "./viewer-cookies"
 
-// Authentication and viewer cookies must finish before the response headers are sent; the
-// listing is left pending so the document can stream a skeleton while D1 is queried.
-export async function loadArchiveBootstrap(
-  folderId: string | null,
-): Promise<DeferredArchiveBootstrap> {
+// Authentication and viewer cookies must finish before the response headers are sent; path
+// resolution and listing stay pending so the document can stream a skeleton while D1 is queried.
+export async function loadArchiveBootstrap(path: string): Promise<DeferredArchiveBootstrap> {
   const request = getRequest()
   const headers = getResponseHeaders()
   headers.set("cache-control", "private, no-store")
@@ -37,13 +35,20 @@ export async function loadArchiveBootstrap(
     { signal: request.signal },
   )
   if (!session) return { layout, session: null }
-  const listing = runtime.runPromise(
+  const result = runtime.runPromise(
     Effect.gen(function* () {
       const catalog = yield* Catalog
-      return yield* catalog.list(folderId)
+      const resolved = yield* catalog.resolvePath(path)
+      const listing = yield* catalog.list(resolved.folderId)
+      return {
+        folderId: resolved.folderId,
+        folderPath: resolved.folderPath,
+        activeFile: resolved.file,
+        listing,
+      }
     }).pipe(
       Effect.tapCause((cause) => Effect.logError("Archive SSR listing failed", cause)),
-      // Defects are caught too, so a failed listing renders in the app rather than as a 500.
+      // Defects are caught too, so a failed listing or missing path renders in the app rather than 500.
       Effect.catchCause((cause) => {
         const error = Cause.squash(cause)
         return Effect.succeed(
@@ -55,9 +60,9 @@ export async function loadArchiveBootstrap(
               }),
         )
       }),
-      Effect.map(Schema.encodeSync(BootstrapListing)),
+      Effect.map(Schema.encodeSync(BootstrapResult)),
     ),
     { signal: request.signal },
   )
-  return { layout, session: Schema.encodeSync(Session)(session), folderId, listing }
+  return { layout, session: Schema.encodeSync(Session)(session), path, result }
 }

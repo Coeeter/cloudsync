@@ -72,6 +72,8 @@ export const rpcHandlers = Effect.gen(function* () {
         .pipe(Effect.catch((error) => asRpcError(Effect.fail(error)))),
     "catalog.list": ({ parentId, cursor, limit, trashed }, options) =>
       protect(options.headers, catalog.list(parentId, { cursor, limit, trashed })),
+    "catalog.resolvePath": ({ path }, options) =>
+      protect(options.headers, catalog.resolvePath(path)),
     "catalog.search": ({ query, limit, parentId }, options) =>
       protect(options.headers, catalog.search(query, limit, parentId)),
     "catalog.selectionIds": ({ parentId, query, trashed }, options) =>

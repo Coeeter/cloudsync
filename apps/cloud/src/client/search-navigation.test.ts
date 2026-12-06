@@ -5,24 +5,35 @@ import {
   createRoute,
   createRouter,
 } from "@tanstack/react-router"
-import { Route } from "../routes/index"
-import { registry, searchQueryAtom } from "./state"
+import { Route as FilesRoute } from "../routes/files.$"
+import { Route as IndexRoute } from "../routes/index"
+import { clearKnownPaths, registry, searchQueryAtom } from "./state"
 
-afterEach(() => registry.set(searchQueryAtom, ""))
+afterEach(() => {
+  registry.set(searchQueryAtom, "")
+  clearKnownPaths()
+})
 
 async function makeRouter(initialEntry = "/") {
   const root = createRootRoute()
-  // Run the loader in Bun; history.push below models navigation because server routers ignore navigate().
   const index = createRoute({
     getParentRoute: () => root,
     path: "/",
-    validateSearch: Route.options.validateSearch,
-    loaderDeps: Route.options.loaderDeps,
-    loader: Route.options.loader,
+    validateSearch: IndexRoute.options.validateSearch,
+    loaderDeps: IndexRoute.options.loaderDeps,
+    loader: IndexRoute.options.loader,
+    ssr: true,
+  })
+  const files = createRoute({
+    getParentRoute: () => root,
+    path: "/files/$",
+    validateSearch: FilesRoute.options.validateSearch,
+    loaderDeps: FilesRoute.options.loaderDeps,
+    loader: FilesRoute.options.loader,
     ssr: true,
   })
   const router = createRouter({
-    routeTree: root.addChildren([index]),
+    routeTree: root.addChildren([index, files]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
     defaultPreloadStaleTime: 0,
   })
@@ -33,31 +44,26 @@ async function makeRouter(initialEntry = "/") {
 it("keeps the search during folder preloading and clears it on navigation", async () => {
   const router = await makeRouter()
   registry.set(searchQueryAtom, "Signal")
-  const search = { folder: "00000000-0000-0000-0000-000000000001", recycle: undefined }
-  await router.preloadRoute({ to: "/", search })
+  await router.preloadRoute({ to: "/files/$", params: { _splat: "Albums/Summer" } })
   expect(registry.get(searchQueryAtom)).toBe("Signal")
   expect(router.state.location.href).toBe("/")
-  router.history.push(router.buildLocation({ to: "/", search }).href)
+  router.history.push(
+    router.buildLocation({ to: "/files/$", params: { _splat: "Albums/Summer" } }).href,
+  )
   await router.load()
   expect(registry.get(searchQueryAtom)).toBe("")
 })
 
 it("preserves the query when switching to global search, then clears it when opening a folder", async () => {
-  const router = await makeRouter("/?folder=00000000-0000-0000-0000-000000000001")
+  const router = await makeRouter("/files/Albums")
   registry.set(searchQueryAtom, "Signal")
-  const search = { folder: undefined, recycle: undefined, q: "Signal" }
-  await router.preloadRoute({ to: "/", search })
+  await router.preloadRoute({ to: "/", search: { q: "Signal" } })
   expect(registry.get(searchQueryAtom)).toBe("Signal")
-  router.history.push(router.buildLocation({ to: "/", search }).href)
+  router.history.push(router.buildLocation({ to: "/", search: { q: "Signal" } }).href)
   await router.load()
-  expect(router.state.location.search.folder).toBeUndefined()
+  expect(router.state.location.pathname).toBe("/")
   expect(registry.get(searchQueryAtom)).toBe("Signal")
-  router.history.push(
-    router.buildLocation({
-      to: "/",
-      search: { folder: "00000000-0000-0000-0000-000000000002", recycle: undefined },
-    }).href,
-  )
+  router.history.push(router.buildLocation({ to: "/files/$", params: { _splat: "Docs" } }).href)
   await router.load()
   expect(registry.get(searchQueryAtom)).toBe("")
 })

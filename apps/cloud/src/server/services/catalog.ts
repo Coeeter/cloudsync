@@ -12,6 +12,7 @@ import {
   ObjectUploadTicket,
   Ok,
   PreviewManifest,
+  ResolvedPath,
   SearchResponse,
   SearchResult,
   UploadTicket,
@@ -42,6 +43,7 @@ export interface CatalogShape {
       readonly trashed?: boolean | undefined
     },
   ) => Effect.Effect<DirectoryListing, CatalogFailure>
+  readonly resolvePath: (path: string) => Effect.Effect<ResolvedPath, CatalogFailure>
   readonly search: (
     query: string,
     limit?: number,
@@ -171,6 +173,30 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
             ],
             entries: result.chain[0] ? rendered.slice(1) : rendered,
             nextCursor: result.nextCursor,
+          })
+        })
+      const resolvePath: CatalogShape["resolvePath"] = (rawPath) =>
+        Effect.gen(function* () {
+          const trimmed = rawPath.replace(/^\/+|\/+$/g, "")
+          if (!trimmed) return ResolvedPath.make({ folderId: null, folderPath: "", file: null })
+          const segments = trimmed.split("/")
+          if (segments.some((segment) => !segment)) return yield* notFound("Path not found")
+          const { target, chain } = yield* run(Store.resolvePath(segments))
+          if (!target) return ResolvedPath.make({ folderId: null, folderPath: "", file: null })
+          if (target.kind === "directory") {
+            return ResolvedPath.make({
+              folderId: target.id,
+              folderPath: chain.map((item) => item.name).join("/"),
+              file: null,
+            })
+          }
+          return ResolvedPath.make({
+            folderId: target.parentId,
+            folderPath: chain
+              .slice(0, -1)
+              .map((item) => item.name)
+              .join("/"),
+            file: yield* entry(target),
           })
         })
       const search: CatalogShape["search"] = (query, limit = 100, parentId = null) =>
@@ -487,6 +513,7 @@ export class Catalog extends Context.Service<Catalog, CatalogShape>()("@cloudsyn
       })
       return Catalog.of({
         list,
+        resolvePath,
         search,
         selectionIds,
         bulk,
