@@ -6,15 +6,9 @@ users, bidirectional sync or content AI.
 
 ## Deployment
 
-- Cloudflare Workers serves the website and RPC API; D1 (SQLite) owns metadata. Originals stay in
-  private Singapore S3 and are read only through signed CloudFront delivery. An AWS Lambda in the
-  same region as S3 builds ZIPs. This replaced Dokploy/PostgreSQL, and the earlier DynamoDB plan
-  was dropped.
-- Cloudflare Access guards the custom domain; the Worker still verifies the Access JWT on every
-  route. Local development runs without Access.
-- Pushes to `main` deploy prod; see [releases](cloudflare/releases.md). Wrangler owns Cloudflare,
-  Terraform owns AWS, Doppler project `cloudsync` is the secret source.
-- Expected cost is the $5/month Workers floor plus small Lambda usage; see [cost](cloudflare/cost.md).
+Workers + D1 replaced Dokploy/PostgreSQL. Originals stay in private Singapore S3 behind signed
+CloudFront, and the ZIP Lambda runs in the same region so original bytes never cross into
+Cloudflare.
 
 ## Ingestion
 
