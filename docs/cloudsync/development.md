@@ -1,6 +1,6 @@
 # Development and validation
 
-Cloudsync now targets Cloudflare Workers + D1, with a Node Lambda for ZIPs. Production is still Dokploy/PostgreSQL until a separately authorized cutover. See [current plan](../cloudflare/plan.md) and [cutover](../cloudflare/cutover.md).
+Cloudsync runs on Cloudflare Workers + D1, with a Node Lambda for ZIPs; see [context](../context.md).
 
 Doppler project cloudsync (dev/prod) is the runtime secret source and supplies the dev S3 bucket (`doppler run --project cloudsync --config dev -- bun run dev`). Local development has no Cloudflare Access in front, so without `ACCESS_TEAM_DOMAIN`/`ACCESS_AUD` every request is the owner; production refuses to start without them. Never print secrets or signed URLs. The prepared release workflow pipes a selected Doppler payload directly to Wrangler. Lambda ZIP credentials use IAM; its webhook secret comes from one standard SSM SecureString outside Terraform state.
 
